@@ -1,0 +1,21 @@
+[package]
+name = "rayo"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal ligera y rapida para Windows, con extras para Claude Code"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2.32"
+alacritty_terminal = { version = "0.26.0", default-features = false }
+clipboard-win = "5.4.3"
+memmap2 = "0.9.12"
+softbuffer = { version = "0.4.8", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

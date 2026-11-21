@@ -1,0 +1,388 @@
+//! Render por CPU directo al buffer de softbuffer. Solo redibuja filas dañadas
+//! (damage tracking de alacritty_terminal) y presenta solo esos rectangulos.
+
+use std::num::NonZeroU32;
+
+use alacritty_terminal::event::EventListener;
+use alacritty_terminal::index::{Column, Point};
+use alacritty_terminal::selection::SelectionRange;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Term, TermDamage, point_to_viewport};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use softbuffer::Rect;
+
+use crate::boxdraw;
+use crate::config::Config;
+use crate::font::{Fonts, Glyph};
+
+/// Vista mutable del framebuffer con rectangulo de recorte.
+pub struct Canvas<'a> {
+    px: &'a mut [u32],
+    stride: usize,
+    clip: (i32, i32, i32, i32),
+}
+
+#[inline]
+fn mix(d: u32, s: u32, a: u32) -> u32 {
+    let ia = 255 - a;
+    let ch = |sh: u32| ((((s >> sh) & 255) * a + ((d >> sh) & 255) * ia + 127) / 255) << sh;
+    ch(16) | ch(8) | ch(0)
+}
+
+impl<'a> Canvas<'a> {
+    fn new(px: &'a mut [u32], w: usize, h: usize) -> Self {
+        Canvas {
+            px,
+            stride: w,
+            clip: (0, 0, w as i32, h as i32),
+        }
+    }
+
+    fn set_clip_rows(&mut self, y0: i32, y1: i32) {
+        self.clip.1 = y0;
+        self.clip.3 = y1;
+    }
+
+    fn full_clip(&mut self) {
+        let h = (self.px.len() / self.stride.max(1)) as i32;
+        self.clip = (0, 0, self.stride as i32, h);
+    }
+
+    pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (x0, y0, x1, y1) = (x.max(cx0), y.max(cy0), (x + w).min(cx1), (y + h).min(cy1));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for yy in y0..y1 {
+            let row = yy as usize * self.stride;
+            self.px[row + x0 as usize..row + x1 as usize].fill(c);
+        }
+    }
+
+    pub fn fill_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32, a: u8) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.blend(xx, yy, c, a);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn blend(&mut self, x: i32, y: i32, c: u32, a: u8) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        if a == 0 || x < cx0 || y < cy0 || x >= cx1 || y >= cy1 {
+            return;
+        }
+        let i = y as usize * self.stride + x as usize;
+        self.px[i] = if a == 255 {
+            c
+        } else {
+            mix(self.px[i], c, a as u32)
+        };
+    }
+
+    fn glyph(&mut self, x: i32, y: i32, g: &Glyph, c: u32) {
+        for row in 0..g.h {
+            let yy = y + row as i32;
+            if yy < self.clip.1 || yy >= self.clip.3 {
+                continue;
+            }
+            let src = &g.data[row * g.w..(row + 1) * g.w];
+            for (col, &a) in src.iter().enumerate() {
+                if a != 0 {
+                    self.blend(x + col as i32, yy, c, a);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn pack(c: Rgb) -> u32 {
+    (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
+}
+
+#[inline]
+fn scale(c: u32, f: u32) -> u32 {
+    let ch = |sh: u32| (((c >> sh) & 255) * f / 100) << sh;
+    ch(16) | ch(8) | ch(0)
+}
+
+pub fn build_palette(cfg: &Config) -> [u32; 269] {
+    let mut p = [0u32; 269];
+    p[..16].copy_from_slice(&cfg.ansi);
+    let lv = [0u32, 95, 135, 175, 215, 255];
+    for i in 0..216 {
+        p[16 + i] = lv[i / 36] << 16 | lv[(i / 6) % 6] << 8 | lv[i % 6];
+    }
+    for i in 0..24 {
+        let g = 8 + 10 * i as u32;
+        p[232 + i] = g << 16 | g << 8 | g;
+    }
+    p[NamedColor::Foreground as usize] = cfg.fg;
+    p[NamedColor::Background as usize] = cfg.bg;
+    p[NamedColor::Cursor as usize] = cfg.cursor;
+    for i in 0..8 {
+        p[NamedColor::DimBlack as usize + i] = scale(cfg.ansi[i], 66);
+    }
+    p[NamedColor::BrightForeground as usize] = cfg.fg;
+    p[NamedColor::DimForeground as usize] = scale(cfg.fg, 66);
+    p
+}
+
+pub struct Renderer {
+    pub fonts: Fonts,
+    pub pad: usize,
+    pub width: usize,
+    pub height: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub palette: [u32; 269],
+    pub selection_bg: u32,
+    pub force_full: bool,
+    last_sel: Option<SelectionRange>,
+    dirty: Vec<bool>,
+}
+
+impl Renderer {
+    pub fn new(fonts: Fonts, pad: usize, cfg: &Config, w: u32, h: u32) -> Self {
+        let mut r = Renderer {
+            fonts,
+            pad,
+            width: 0,
+            height: 0,
+            cols: 2,
+            rows: 1,
+            palette: build_palette(cfg),
+            selection_bg: cfg.selection,
+            force_full: true,
+            last_sel: None,
+            dirty: Vec::new(),
+        };
+        r.resize(w, h);
+        r
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        self.width = w as usize;
+        self.height = h as usize;
+        self.cols = (self.width.saturating_sub(2 * self.pad) / self.fonts.cell_w).max(2);
+        self.rows = (self.height.saturating_sub(2 * self.pad) / self.fonts.cell_h).max(1);
+        self.force_full = true;
+    }
+
+    fn resolve(&self, c: Color, colors: &Colors) -> u32 {
+        match c {
+            Color::Spec(rgb) => pack(rgb),
+            Color::Named(n) => colors[n].map(pack).unwrap_or(self.palette[n as usize]),
+            Color::Indexed(i) => colors[i as usize]
+                .map(pack)
+                .unwrap_or(self.palette[i as usize]),
+        }
+    }
+
+    pub fn rgb(&self, idx: usize, colors: &Colors) -> Rgb {
+        colors[idx].unwrap_or_else(|| {
+            let c = self.palette[idx.min(268)];
+            Rgb {
+                r: (c >> 16) as u8,
+                g: (c >> 8) as u8,
+                b: c as u8,
+            }
+        })
+    }
+
+    fn cell_colors(&self, cell: &Cell, colors: &Colors) -> (u32, u32) {
+        let mut fg = self.resolve(cell.fg, colors);
+        let mut bg = self.resolve(cell.bg, colors);
+        if cell.flags.contains(Flags::DIM) {
+            fg = scale(fg, 66);
+        }
+        if cell.flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.flags.contains(Flags::HIDDEN) {
+            fg = bg;
+        }
+        (fg, bg)
+    }
+
+    /// Dibuja lo dañado. Devuelve rectangulos a presentar (vacio = nada cambio).
+    pub fn draw<T: EventListener>(
+        &mut self,
+        buf: &mut [u32],
+        term: &mut Term<T>,
+        focused: bool,
+        buffer_lost: bool,
+    ) -> Vec<Rect> {
+        let mut full = self.force_full || buffer_lost;
+        self.force_full = false;
+        self.dirty.clear();
+        self.dirty.resize(self.rows, false);
+        match term.damage() {
+            TermDamage::Full => full = true,
+            TermDamage::Partial(it) => {
+                for d in it {
+                    if d.line < self.rows {
+                        self.dirty[d.line] = true;
+                    }
+                }
+            }
+        }
+        term.reset_damage();
+
+        let content = term.renderable_content();
+        if content.selection != self.last_sel {
+            self.last_sel = content.selection;
+            full = true;
+        }
+        if full {
+            self.dirty.iter_mut().for_each(|d| *d = true);
+        }
+        if !self.dirty.iter().any(|&d| d) {
+            return Vec::new();
+        }
+
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let pad = self.pad;
+        let colors = content.colors;
+        let default_bg = self.resolve(Color::Named(NamedColor::Background), colors);
+        let cursor_color = self.resolve(Color::Named(NamedColor::Cursor), colors);
+        let cursor = content.cursor;
+        let cursor_vp = point_to_viewport(content.display_offset, cursor.point);
+        let thin = (ch / 18).max(1) as i32;
+
+        let mut cv = Canvas::new(buf, self.width, self.height);
+        if full {
+            cv.fill(0, 0, self.width as i32, self.height as i32, default_bg);
+        } else {
+            for (row, _) in self.dirty.iter().enumerate().filter(|(_, d)| **d) {
+                cv.fill(
+                    0,
+                    (pad + row * ch) as i32,
+                    self.width as i32,
+                    ch as i32,
+                    default_bg,
+                );
+            }
+        }
+
+        let off = content.display_offset as i32;
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + off;
+            if row < 0 || row as usize >= self.rows || !self.dirty[row as usize] {
+                continue;
+            }
+            let row = row as usize;
+            let col = indexed.point.column.0;
+            let cell = indexed.cell;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || col >= self.cols {
+                continue;
+            }
+            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let span = if wide { 2 } else { 1 };
+            let (mut fg, mut bg) = self.cell_colors(cell, colors);
+
+            if let Some(sel) = content.selection
+                && sel.contains_cell(&indexed, cursor.point, cursor.shape)
+            {
+                bg = self.selection_bg;
+            }
+            let is_cursor = cursor.shape != CursorShape::Hidden
+                && cursor_vp == Some(Point::new(row, Column(col)));
+            let block = is_cursor && focused && cursor.shape == CursorShape::Block;
+            if block {
+                fg = bg;
+                bg = cursor_color;
+            }
+
+            let (x, y, w) = (
+                (pad + col * cw) as i32,
+                (pad + row * ch) as i32,
+                (cw * span) as i32,
+            );
+            cv.set_clip_rows(y, y + ch as i32);
+            if bg != default_bg {
+                cv.fill(x, y, w, ch as i32, bg);
+            }
+
+            let c = cell.c;
+            if c != ' '
+                && c != '\t'
+                && !cell.flags.contains(Flags::HIDDEN)
+                && !boxdraw::draw(&mut cv, c, x, y, w, ch as i32, fg)
+            {
+                let bold = cell.flags.contains(Flags::BOLD);
+                if let Some(g) = self.fonts.glyph(c, bold, wide) {
+                    cv.glyph(x + g.left, y + g.top, g, fg);
+                }
+            }
+
+            if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                let uc = cell
+                    .underline_color()
+                    .map(|c| self.resolve(c, colors))
+                    .unwrap_or(fg);
+                let uy = y + (self.fonts.baseline + 1 + thin / 2).min(ch as i32 - thin);
+                cv.fill(x, uy, w, thin, uc);
+                if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+                    cv.fill(x, uy - 2 * thin, w, thin, uc);
+                }
+            }
+            if cell.flags.contains(Flags::STRIKEOUT) {
+                let sy = y + (self.fonts.baseline as f32 * 0.62) as i32;
+                cv.fill(x, sy, w, thin, fg);
+            }
+
+            if is_cursor && !block {
+                let chi = ch as i32;
+                match cursor.shape {
+                    CursorShape::Beam => cv.fill(x, y, (cw as i32 / 8).max(2), chi, cursor_color),
+                    CursorShape::Underline => {
+                        let t = (chi / 10).max(2);
+                        cv.fill(x, y + chi - t, w, t, cursor_color)
+                    }
+                    _ => {
+                        cv.fill(x, y, w, 1, cursor_color);
+                        cv.fill(x, y + chi - 1, w, 1, cursor_color);
+                        cv.fill(x, y, 1, chi, cursor_color);
+                        cv.fill(x + w - 1, y, 1, chi, cursor_color);
+                    }
+                }
+            }
+        }
+        cv.full_clip();
+
+        let w = NonZeroU32::new(self.width as u32).unwrap();
+        if full {
+            return vec![Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: NonZeroU32::new(self.height as u32).unwrap(),
+            }];
+        }
+        // Fusiona filas contiguas en un rect cada una.
+        let mut rects = Vec::new();
+        let mut r = 0;
+        while r < self.rows {
+            if !self.dirty[r] {
+                r += 1;
+                continue;
+            }
+            let start = r;
+            while r < self.rows && self.dirty[r] {
+                r += 1;
+            }
+            rects.push(Rect {
+                x: 0,
+                y: (pad + start * ch) as u32,
+                width: w,
+                height: NonZeroU32::new(((r - start) * ch) as u32).unwrap(),
+            });
+        }
+        rects
+    }
+}

@@ -1,0 +1,25 @@
+# rayo: copiar a %APPDATA%\rayo\rayo.conf (o apuntar RAYO_CONFIG a otro archivo).
+# Formato: clave = valor. Todo es opcional.
+
+# Archivo de fuente: nombre en C:\Windows\Fonts / fuentes de usuario, o ruta absoluta.
+# font = CascadiaMono.ttf
+# Tamano en puntos (como Windows Terminal).
+# font_size = 12
+
+# Linea de comando completa del shell. Default: pwsh.exe si existe, si no powershell.exe.
+# shell = pwsh.exe -NoLogo
+# cwd = D:\
+
+# padding = 6
+# scrollback = 10000
+# columns = 120
+# rows = 32
+
+# Colores (#rrggbb).
+# foreground = #d6d9e0
+# background = #0f1115
+# cursor = #d97757
+# selection = #2c3a52
+# color0 = #1b1e24
+# color1 = #e06c75
+# ... hasta color15
