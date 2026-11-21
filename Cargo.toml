@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Terminal ligera y rapida para Windows, con extras para Claude Code"
 publish = false
+license = "MIT"
 
 [dependencies]
 ab_glyph = "0.2.32"

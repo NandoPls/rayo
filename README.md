@@ -80,3 +80,7 @@ Ver [`rayo.conf.example`](rayo.conf.example).
 - Rutas `archivo:línea` clicables.
 - ConPTY nuevo (`conpty.dll` + `OpenConsole.exe`) junto al exe.
 - Itálica, búsqueda en el historial.
+
+## Licencia
+
+MIT. Ver [`LICENSE`](LICENSE).
