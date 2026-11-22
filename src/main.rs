@@ -13,6 +13,7 @@ mod search;
 mod session;
 mod settings;
 mod themes;
+mod update;
 mod win32;
 
 use std::borrow::Cow;
@@ -57,6 +58,8 @@ enum Ev {
     Term(u64, TermEvent),
     /// Aviso de un hook de Claude Code (ver `claude`).
     Claude(u64, claude::State),
+    /// Termino una actualizacion (ver `update`).
+    Updated(update::Outcome),
 }
 
 /// Puente: eventos del hilo PTY -> loop de winit.
@@ -272,6 +275,8 @@ struct Win {
     cfg: Config,
     /// Panel de configuracion abierto, con lo que hay bajo el mouse.
     settings: Option<settings::Item>,
+    /// Resultado de la ultima actualizacion automatica.
+    updated: Option<update::Outcome>,
 }
 
 impl Win {
@@ -608,6 +613,7 @@ impl Win {
             }
             settings::Item::Mic => self.cfg.mic = !self.cfg.mic,
             settings::Item::SelectDelete => self.cfg.select_delete = !self.cfg.select_delete,
+            settings::Item::AutoUpdate => self.cfg.auto_update = !self.cfg.auto_update,
         }
         self.cfg.save_prefs();
         self.r.force_full = true;
@@ -786,6 +792,8 @@ impl Win {
                 theme: self.cfg.theme,
                 mic: self.cfg.mic,
                 select_delete: self.cfg.select_delete,
+                auto_update: self.cfg.auto_update,
+                update_note: self.update_note(),
                 hover,
             };
             (self.panel(), st)
@@ -1423,6 +1431,23 @@ impl Win {
         }
     }
 
+    fn on_updated(&mut self, o: update::Outcome) {
+        self.updated = Some(o);
+        self.r.gear_badge = o == update::Outcome::Installed;
+        self.r.overlay_dirty = true;
+        self.bar_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn update_note(&self) -> &'static str {
+        match self.updated {
+            Some(update::Outcome::Installed) => "Versión nueva al reabrir",
+            Some(update::Outcome::Failed) => "Falló: ver update.log",
+            None if update::available() => "Desde git, cada 6 h",
+            None => "Solo en la copia instalada",
+        }
+    }
+
     fn on_claude(&mut self, id: u64, st: claude::State) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
@@ -1591,6 +1616,7 @@ impl App {
             search: None,
             cfg: cfg.clone(),
             settings: None,
+            updated: None,
         };
         w.set_scale(scale);
         w.r.resize(iw, ih);
@@ -1635,6 +1661,7 @@ impl ApplicationHandler<Ev> for App {
         match ev {
             Ev::Term(tab, ev) => w.on_term_event(tab, ev),
             Ev::Claude(tab, st) => w.on_claude(tab, st),
+            Ev::Updated(o) => w.on_updated(o),
         }
         if w.exit {
             el.exit();
@@ -1761,6 +1788,12 @@ fn main() {
     claude::serve(move |tab, st| {
         let _ = tx.send_event(Ev::Claude(tab, st));
     });
+    if cfg.auto_update && update::available() {
+        let tx = proxy.clone();
+        update::spawn(move |o| {
+            let _ = tx.send_event(Ev::Updated(o));
+        });
+    }
     let mut app = App {
         cfg,
         proxy,

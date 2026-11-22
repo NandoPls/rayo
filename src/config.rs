@@ -40,6 +40,8 @@ pub struct Config {
     pub mic: bool,
     /// Retroceso/Supr con texto marcado en la linea del cursor lo borra.
     pub select_delete: bool,
+    /// Actualizarse solo desde el repo git (ver `update`).
+    pub auto_update: bool,
     pub fg: u32,
     pub bg: u32,
     pub cursor: u32,
@@ -64,6 +66,7 @@ impl Default for Config {
             theme: 0,
             mic: true,
             select_delete: false,
+            auto_update: true,
             fg: 0,
             bg: 0,
             cursor: 0,
@@ -107,8 +110,8 @@ impl Config {
         }
         let text = format!(
             "# Lo escribe rayo desde el panel de configuracion.\n\
-             theme = {}\nmic = {}\nselect_delete = {}\n",
-            THEMES[self.theme].id, self.mic as u8, self.select_delete as u8
+             theme = {}\nmic = {}\nselect_delete = {}\nauto_update = {}\n",
+            THEMES[self.theme].id, self.mic as u8, self.select_delete as u8, self.auto_update as u8
         );
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, text).is_ok() {
@@ -211,6 +214,7 @@ pub fn load() -> Config {
             "theme" => theme = Some(crate::themes::find(v)),
             "mic" => c.mic = parse_bool(v, c.mic),
             "select_delete" => c.select_delete = parse_bool(v, c.select_delete),
+            "auto_update" => c.auto_update = parse_bool(v, c.auto_update),
             _ => {}
         }
     }
@@ -222,6 +226,7 @@ pub fn load() -> Config {
             "theme" => theme = Some(crate::themes::find(v)),
             "mic" => c.mic = parse_bool(v, c.mic),
             "select_delete" => c.select_delete = parse_bool(v, c.select_delete),
+            "auto_update" => c.auto_update = parse_bool(v, c.auto_update),
             _ => {}
         }
     }

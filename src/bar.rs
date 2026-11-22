@@ -264,6 +264,7 @@ pub fn draw(
     maximized: bool,
     search: Option<&SearchView>,
     settings_open: bool,
+    gear_badge: bool,
 ) {
     cv.fill(0, 0, l.width(), l.h, th.bg);
     let r = l.px(6.0) as f32;
@@ -362,6 +363,17 @@ pub fn draw(
             gbg,
         );
         cv.round_rect(kx, y - kd / 2, kd, kd, kd as f32 / 2.0, gc);
+    }
+    if gear_badge {
+        let d = l.px(6.0);
+        cv.round_rect(
+            gx + gw - d - l.px(4.0),
+            gy + l.px(4.0),
+            d,
+            d,
+            d as f32 / 2.0,
+            th.ok,
+        );
     }
 
     if let Some(mic) = l.mic {

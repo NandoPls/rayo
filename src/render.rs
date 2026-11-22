@@ -208,6 +208,8 @@ pub struct Renderer {
     pub overlay: Option<(i32, i32)>,
     /// El panel cambio: repintar lo que tapa aunque la terminal no cambie.
     pub overlay_dirty: bool,
+    /// Punto en el boton de ajustes (hay una version nueva instalada).
+    pub gear_badge: bool,
 }
 
 impl Renderer {
@@ -232,6 +234,7 @@ impl Renderer {
             dirty: Vec::new(),
             overlay: None,
             overlay_dirty: false,
+            gear_badge: false,
         }
     }
 
@@ -564,6 +567,7 @@ impl Renderer {
             maximized,
             search,
             settings_open,
+            self.gear_badge,
         );
         Some(Rect {
             x: 0,
@@ -658,6 +662,7 @@ mod tests {
             failed: false,
         };
         let search = std::env::var_os("RAYO_DUMP_SEARCH").map(|_| &sv);
+        r.gear_badge = true;
         r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, search, true, true);
         let l = bar::Layout::new(w, r.top, 1.0, tabs.len(), false, true);
         let p = crate::settings::Panel::new(l.gear(), r.top, w, 1.0, r.ui.cell_h);
@@ -665,6 +670,8 @@ mod tests {
             theme: cfg.theme,
             mic: true,
             select_delete: false,
+            auto_update: true,
+            update_note: "Versión nueva al reabrir",
             hover: crate::settings::Item::Theme(2),
         };
         r.draw_panel(&mut buf, &p, &st);

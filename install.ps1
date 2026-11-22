@@ -6,13 +6,22 @@ Instala rayo para el usuario actual (sin admin):
   - "Abrir en rayo" en el menu contextual de carpetas (Mostrar mas opciones en Windows 11)
   - conpty.dll + OpenConsole.exe nuevos de Microsoft (NuGet, firma verificada):
     la salida grande va ~10-25% mas rapido que con el ConPTY de Windows
+  - hooks de Claude Code en ~/.claude/settings.json (estado en las pestanas),
+    con respaldo previo; solo agrega los que falten
+  - autoupdate: el exe guarda esta carpeta y el commit; rayo mira el repo cada
+    6 h y si hay commits nuevos corre este script con -Update
 
   .\install.ps1                 compilar e instalar / actualizar
   .\install.ps1 -NoContextMenu  sin menu contextual
   .\install.ps1 -NoConpty       usar el ConPTY de Windows (quita conpty.dll si estaba)
+  .\install.ps1 -NoClaudeHooks  no tocar la config de Claude Code
+  .\install.ps1 -NoAutoUpdate   exe sin autoupdate ni rutas de esta maquina (para publicar)
+  .\install.ps1 -Update         lo que usa el autoupdate: git pull (si el arbol esta
+                                limpio) + compilar + instalar, con las opciones de antes
   .\install.ps1 -Uninstall      quitar todo (la config en %APPDATA%\rayo se conserva)
 #>
-param([switch]$Uninstall, [switch]$NoBuild, [switch]$NoContextMenu, [switch]$NoConpty)
+param([switch]$Uninstall, [switch]$NoBuild, [switch]$NoContextMenu, [switch]$NoConpty,
+  [switch]$NoClaudeHooks, [switch]$NoAutoUpdate, [switch]$Update)
 $ErrorActionPreference = 'Stop'
 if (-not $env:LOCALAPPDATA -or -not $env:APPDATA) { throw 'LOCALAPPDATA/APPDATA no definidos' }
 
@@ -28,6 +37,57 @@ $menus = @(
 )
 
 function Remove-Menus { foreach ($m in $menus) { if (Test-Path $m.Key) { Remove-Item $m.Key -Recurse -Force } } }
+
+# Hooks de Claude Code -> `rayo.exe --hook <estado>`. $add = agregar los que
+# falten; si no, quitar los de rayo. Respaldo antes de escribir.
+$claudeHooks = @(
+  @{ Event = 'UserPromptSubmit'; State = 'working' },
+  @{ Event = 'PostToolUse'; State = 'working'; Matcher = '*' },
+  @{ Event = 'Notification'; State = 'wait'; Matcher = 'permission_prompt|elicitation_dialog' },
+  @{ Event = 'Stop'; State = 'done' },
+  @{ Event = 'SessionEnd'; State = 'off' }
+)
+function Set-ClaudeHooks([bool]$add) {
+  $cdir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+  if (-not (Test-Path $cdir)) { return }
+  $file = Join-Path $cdir 'settings.json'
+  $raw = if (Test-Path $file) { [IO.File]::ReadAllText($file) } else { '{}' }
+  $cfg = $raw | ConvertFrom-Json
+  if (-not $cfg) { $cfg = New-Object PSObject }
+  $isRayo = { param($e) @($e.hooks | Where-Object { $_.command -match 'rayo\.exe --hook' }).Count -gt 0 }
+  $hooks = $cfg.hooks
+  $changed = $false
+  if ($add) {
+    if (-not $hooks) { $hooks = New-Object PSObject; $cfg | Add-Member -NotePropertyName hooks -NotePropertyValue $hooks }
+    $cmd = $exe.Replace([char]92, [char]47) + ' --hook '
+    foreach ($h in $claudeHooks) {
+      $list = @($hooks.($h.Event) | Where-Object { $_ })
+      if (@($list | Where-Object { & $isRayo $_ }).Count) { continue }
+      $entry = [ordered]@{}
+      if ($h.Matcher) { $entry.matcher = $h.Matcher }
+      $entry.hooks = @([ordered]@{ type = 'command'; command = $cmd + $h.State; timeout = 5 })
+      $list += [PSCustomObject]$entry
+      $hooks | Add-Member -NotePropertyName $h.Event -NotePropertyValue $list -Force
+      $changed = $true
+    }
+  } elseif ($hooks) {
+    foreach ($h in $claudeHooks) {
+      $list = @($hooks.($h.Event) | Where-Object { $_ })
+      $keep = @($list | Where-Object { -not (& $isRayo $_) })
+      if ($keep.Count -eq $list.Count) { continue }
+      if ($keep.Count) { $hooks | Add-Member -NotePropertyName $h.Event -NotePropertyValue $keep -Force }
+      else { $hooks.PSObject.Properties.Remove($h.Event) }
+      $changed = $true
+    }
+    if (-not @($hooks.PSObject.Properties).Count) { $cfg.PSObject.Properties.Remove('hooks') }
+  }
+  if (-not $changed) { return }
+  if (Test-Path $file) { Copy-Item $file "$file.bak-rayo" -Force }
+  $json = ConvertTo-Json -InputObject $cfg -Depth 32
+  [IO.File]::WriteAllText($file, $json, (New-Object Text.UTF8Encoding $false))
+  if ($add) { "Hooks de Claude Code agregados (respaldo: $file.bak-rayo)" }
+  else { "Hooks de Claude Code quitados (respaldo: $file.bak-rayo)" }
+}
 
 # Un archivo en uso (rayo abierto, OpenConsole de cada pestana) no se puede
 # borrar, pero Windows deja renombrarlo: se aparta como .old y se limpia despues.
@@ -64,6 +124,7 @@ function Get-Conpty {
 }
 
 if ($Uninstall) {
+  if (-not $NoClaudeHooks) { Set-ClaudeHooks $false }
   if (Test-Path $lnk) { Remove-Item $lnk -Force }
   if (Test-Path $appPaths) { Remove-Item $appPaths -Recurse -Force }
   Remove-Menus
@@ -72,6 +133,18 @@ if ($Uninstall) {
   if ((Test-Path $dir) -and -not (Get-ChildItem $dir)) { Remove-Item $dir -Force }
   'rayo desinstalado. La config en %APPDATA%\rayo se conserva.'
   return
+}
+
+if ($Update) {
+  # Mantener lo elegido en la instalacion anterior.
+  $NoConpty = -not (Test-Path (Join-Path $dir 'conpty.dll'))
+  $NoContextMenu = -not (Test-Path $menus[0].Key)
+  $NoClaudeHooks = $true
+  $ErrorActionPreference = 'Continue'
+  # Solo con el arbol limpio y sin divergir: nunca pisar trabajo local.
+  $dirty = git -C $PSScriptRoot status --porcelain --untracked-files=no
+  if (-not $dirty) { git -C $PSScriptRoot pull --ff-only --quiet 2>&1 | Out-Null }
+  $ErrorActionPreference = 'Stop'
 }
 
 $src = Join-Path $PSScriptRoot 'target\dist\release\rayo.exe'
@@ -86,6 +159,11 @@ if (-not $NoBuild) {
     "--remap-path-prefix=$PSScriptRoot=rayo"
   )
   $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+  # Autoupdate: carpeta del repo y commit compilado, grabados en el exe.
+  if (-not $NoAutoUpdate) {
+    $commit = git -C $PSScriptRoot rev-parse HEAD 2>$null
+    if ($commit) { $env:RAYO_SRC = $PSScriptRoot; $env:RAYO_COMMIT = $commit }
+  }
   # cargo escribe el progreso en stderr; Windows PowerShell lo toma como error si se redirige.
   $ErrorActionPreference = 'Continue'
   try {
@@ -94,6 +172,7 @@ if (-not $NoBuild) {
     if ($LASTEXITCODE) { throw 'cargo build fallo' }
   } finally {
     Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
+    Remove-Item Env:RAYO_SRC, Env:RAYO_COMMIT -ErrorAction SilentlyContinue
     $ErrorActionPreference = 'Stop'
   }
 }
@@ -138,6 +217,8 @@ if ($NoContextMenu) {
     Set-ItemProperty "$($m.Key)\command" '(default)' "`"$exe`" `"$($m.Arg)`""
   }
 }
+
+if (-not $NoClaudeHooks) { Set-ClaudeHooks $true }
 
 $kb = [math]::Round((Get-Item $exe).Length / 1KB)
 "rayo instalado: $exe ($kb KB)"

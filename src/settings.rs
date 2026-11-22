@@ -13,6 +13,7 @@ pub enum Item {
     Theme(usize),
     Mic,
     SelectDelete,
+    AutoUpdate,
 }
 
 /// Lo que muestra el panel.
@@ -20,16 +21,20 @@ pub struct State {
     pub theme: usize,
     pub mic: bool,
     pub select_delete: bool,
+    pub auto_update: bool,
+    /// Subtitulo de "Actualizar solo" (estado de la ultima actualizacion).
+    pub update_note: &'static str,
     pub hover: Item,
 }
 
-const TOGGLES: [(Item, &str, &str); 2] = [
+const TOGGLES: [(Item, &str, &str); 3] = [
     (Item::Mic, "Micrófono", "Dictado por voz"),
     (
         Item::SelectDelete,
         "Borrar selección",
         "Con Retroceso o Supr",
     ),
+    (Item::AutoUpdate, "Actualizar solo", ""),
 ];
 
 pub struct Panel {
@@ -57,7 +62,7 @@ impl Panel {
         let head_h = cell_h + px(14.0);
         let row_h = (cell_h + px(14.0)).max(px(34.0));
         let toggle_h = 2 * cell_h + px(18.0);
-        let h = 2 * pad + 2 * head_h + 6 * row_h + px(9.0) + 2 * toggle_h;
+        let h = 2 * pad + 2 * head_h + 6 * row_h + px(9.0) + TOGGLES.len() as i32 * toggle_h;
         Panel {
             s,
             x,
@@ -226,7 +231,13 @@ impl Panel {
             }
             let on = match item {
                 Item::Mic => st.mic,
+                Item::AutoUpdate => st.auto_update,
                 _ => st.select_delete,
+            };
+            let sub = if item == Item::AutoUpdate {
+                st.update_note
+            } else {
+                sub
             };
             // Interruptor a la derecha.
             let (tw, thh) = (self.px(34.0), self.px(18.0));
@@ -266,7 +277,9 @@ mod tests {
         assert_eq!(p.hit(0.0, 0.0), Item::None);
         assert!(!p.contains(0.0, 0.0));
         // Todo el contenido cabe dentro del panel.
-        let (_, ty, _, th) = p.toggle_row(1);
+        let (cx, cy) = c(p.toggle_row(2));
+        assert_eq!(p.hit(cx, cy), Item::AutoUpdate);
+        let (_, ty, _, th) = p.toggle_row(2);
         assert!(ty + th <= p.y + p.h);
         // Alineado al borde derecho del engranaje.
         assert_eq!(p.x + p.w, 936);
