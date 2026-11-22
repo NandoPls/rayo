@@ -310,21 +310,14 @@ impl Win {
         Ok(())
     }
 
-    fn new_tab(&mut self) {
-        self.open_tab(self.cwd.clone());
-    }
-
     /// Pestaña nueva en la carpeta actual del shell de la pestaña activa.
-    fn duplicate_tab(&mut self) {
+    fn new_tab(&mut self) {
         let cwd = self
-            .tab()
-            .pid
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.pid)
             .and_then(win32::process_cwd)
             .or(self.cwd.clone());
-        self.open_tab(cwd);
-    }
-
-    fn open_tab(&mut self, cwd: Option<PathBuf>) {
         if let Err(e) = self.spawn_tab(cwd) {
             eprintln!("rayo: {e}");
         }
@@ -850,7 +843,7 @@ impl Win {
                     Some(KeyCode::KeyV) => return self.paste(),
                     Some(KeyCode::KeyN) => return new_window(),
                     Some(KeyCode::KeyT) => return self.new_tab(),
-                    Some(KeyCode::KeyD) => return self.duplicate_tab(),
+                    Some(KeyCode::KeyD) => return self.new_tab(),
                     Some(KeyCode::KeyF) => return self.search_toggle(),
                     Some(KeyCode::KeyW) => return self.close_tab(self.active),
                     Some(KeyCode::Tab) => return self.cycle(-1),
