@@ -53,6 +53,102 @@ fn is_delim(c: char) -> bool {
         || ('\u{2190}'..='\u{2BFF}').contains(&c)
 }
 
+/// Fila de pantalla para `find_wrapped`.
+pub struct Row {
+    /// (columna, caracter), sin las mitades de caracteres anchos.
+    pub cells: Vec<(usize, char)>,
+    /// La terminal la continuo en la fila siguiente (WRAPLINE).
+    pub wrapped: bool,
+}
+
+/// Link que puede ocupar varias filas.
+pub struct Link {
+    /// (indice de fila en `rows`, col inicio, col fin).
+    pub spans: Vec<(usize, usize, usize)>,
+    pub target: Target,
+}
+
+/// Cuantas columnas antes del borde cuenta como "cortado en el borde".
+const EDGE: usize = 3;
+/// Filas de mas que se miran hacia arriba y abajo.
+const MAX_JOIN: usize = 3;
+/// Posicion codificada: fila * STRIDE + columna (asi `find` no cambia).
+const STRIDE: usize = 1 << 16;
+
+/// Como sigue la fila `a` en `b`: `Some(true)` = corte de la terminal (se pega
+/// tal cual), `Some(false)` = corte duro de la app en el borde (Claude Code parte
+/// asi URLs y rutas largas: se pegan sin la sangria), `None` = no sigue.
+fn joins(a: &Row, b: &Row, cols: usize) -> Option<bool> {
+    if a.wrapped {
+        return Some(true);
+    }
+    let last = a.cells.iter().rev().find(|(_, c)| *c != ' ')?;
+    let first = b.cells.iter().find(|(_, c)| *c != ' ')?;
+    (last.0 + EDGE >= cols && !is_delim(last.1) && !is_delim(first.1)).then_some(false)
+}
+
+/// Como `find`, pero un link puede seguir en las filas vecinas. `rows[mid]` es
+/// la fila del mouse. Si lo juntado no da link, prueba con la fila sola.
+pub fn find_wrapped(
+    rows: &[Row],
+    mid: usize,
+    col: usize,
+    cols: usize,
+    bases: &mut Bases,
+) -> Option<Link> {
+    // Ventana a medio redimensionar: la fila del mouse puede no existir aun.
+    rows.get(mid)?;
+    let mut lo = mid;
+    while lo > 0 && mid - lo < MAX_JOIN && joins(&rows[lo - 1], &rows[lo], cols).is_some() {
+        lo -= 1;
+    }
+    let mut hi = mid;
+    while hi + 1 < rows.len()
+        && hi - mid < MAX_JOIN
+        && joins(&rows[hi], &rows[hi + 1], cols).is_some()
+    {
+        hi += 1;
+    }
+    if lo < hi {
+        let mut cells = Vec::new();
+        for k in lo..=hi {
+            let mut row: &[(usize, char)] = &rows[k].cells;
+            if k > lo && joins(&rows[k - 1], &rows[k], cols) == Some(false) {
+                let n = row.iter().take_while(|(_, c)| *c == ' ').count();
+                row = &row[n..];
+            }
+            if k < hi && joins(&rows[k], &rows[k + 1], cols) == Some(false) {
+                let n = row.iter().rev().take_while(|(_, c)| *c == ' ').count();
+                row = &row[..row.len() - n];
+            }
+            cells.extend(row.iter().map(|&(c, ch)| (k * STRIDE + c, ch)));
+        }
+        if let Some(f) = find(&cells, mid * STRIDE + col, bases) {
+            let spans = (f.start / STRIDE..=f.end / STRIDE)
+                .map(|k| {
+                    let in_row = cells.iter().filter(|(p, _)| p / STRIDE == k);
+                    let c0 = in_row.clone().map(|(p, _)| p).find(|&&p| p >= f.start);
+                    let c1 = in_row.map(|(p, _)| p).rfind(|&&p| p <= f.end);
+                    (
+                        k,
+                        c0.map_or(0, |p| p % STRIDE),
+                        c1.map_or(0, |p| p % STRIDE),
+                    )
+                })
+                .collect();
+            return Some(Link {
+                spans,
+                target: f.target,
+            });
+        }
+    }
+    let f = find(&rows[mid].cells, col, bases)?;
+    Some(Link {
+        spans: vec![(mid, f.start, f.end)],
+        target: f.target,
+    })
+}
+
 /// `cells`: (columna, caracter) de la fila, sin las mitades de caracteres anchos.
 pub fn find(cells: &[(usize, char)], col: usize, bases: &mut Bases) -> Option<Found> {
     let i = cells.iter().rposition(|&(c, _)| c <= col)?;
@@ -335,6 +431,42 @@ mod tests {
             Target::Url(u) => Some((u, None, None)),
             Target::File { line, col, .. } => Some((span, line, col)),
         }
+    }
+
+    fn rows(lines: &[(&str, bool)]) -> Vec<Row> {
+        lines
+            .iter()
+            .map(|&(s, wrapped)| Row {
+                cells: cells(s),
+                wrapped,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partido_en_filas() {
+        let b = [PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+        let mut bases = Bases::fixed(b.to_vec());
+        // Soft wrap de la terminal (10 columnas).
+        let r = rows(&[("ver https:", true), ("//a.com/xy", true), ("z fin", false)]);
+        for (mid, col) in [(0, 6), (1, 3), (2, 0)] {
+            let l = find_wrapped(&r, mid, col, 10, &mut bases).unwrap();
+            assert!(matches!(&l.target, Target::Url(u) if u == "https://a.com/xyz"));
+            assert_eq!(l.spans, [(0, 4, 9), (1, 0, 9), (2, 0, 0)]);
+        }
+        // Corte duro en el borde con sangria (Claude Code), 16 columnas.
+        let r = rows(&[("  ⎿  src/main.r", false), ("     s:12 algo", false)]);
+        let l = find_wrapped(&r, 1, 6, 16, &mut bases).unwrap();
+        assert!(matches!(l.target, Target::File { line: Some(12), .. }));
+        assert_eq!(l.spans, [(0, 5, 14), (1, 5, 8)]);
+        // Lejos del borde: no se junta; la fila sola sigue funcionando.
+        let r = rows(&[("src/main.rs", false), ("algo", false)]);
+        let l = find_wrapped(&r, 0, 2, 40, &mut bases).unwrap();
+        assert_eq!(l.spans, [(0, 0, 10)]);
+        // Juntar da algo que no existe: cae a la fila sola.
+        let r = rows(&[("x src/main.rs", false), ("algo", false)]);
+        let l = find_wrapped(&r, 0, 4, 13, &mut bases).unwrap();
+        assert_eq!(l.spans, [(0, 2, 12)]);
     }
 
     #[test]

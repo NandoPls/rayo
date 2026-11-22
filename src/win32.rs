@@ -163,40 +163,63 @@ struct ProcessEntry {
     exe: [u16; 260],
 }
 
-/// Procesos descendientes de `root`, en orden de cercania (hijos, nietos...).
-fn descendants(root: u32) -> Vec<u32> {
-    let mut pairs = Vec::new();
+/// Procesos del sistema: (pid, padre, nombre del exe).
+fn snapshot() -> Vec<(u32, u32, [u16; 260])> {
+    let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(2, 0); // TH32CS_SNAPPROCESS
         if snap == -1 {
-            return Vec::new();
+            return out;
         }
         let mut pe: ProcessEntry = std::mem::zeroed();
         pe.size = size_of::<ProcessEntry>() as u32;
         let mut ok = Process32FirstW(snap, &mut pe);
         while ok != 0 {
-            pairs.push((pe.pid, pe.parent));
+            out.push((pe.pid, pe.parent, pe.exe));
             ok = Process32NextW(snap, &mut pe);
         }
         CloseHandle(snap);
     }
-    let mut out = Vec::new();
+    out
+}
+
+/// Indices en `procs` de los descendientes de `root`, en orden de cercania
+/// (hijos, nietos...).
+fn descendants_in(procs: &[(u32, u32, [u16; 260])], root: u32) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
     let mut frontier = vec![root];
     // Tope de profundidad: los PID se reciclan y podria formarse un ciclo.
     for _ in 0..8 {
-        let next: Vec<u32> = pairs
-            .iter()
-            .filter(|(pid, parent)| frontier.contains(parent) && *pid != root)
-            .map(|&(pid, _)| pid)
-            .filter(|pid| !out.contains(pid))
+        let next: Vec<usize> = (0..procs.len())
+            .filter(|&i| frontier.contains(&procs[i].1) && procs[i].0 != root)
+            .filter(|i| !out.contains(i))
             .collect();
         if next.is_empty() {
             break;
         }
         out.extend_from_slice(&next);
-        frontier = next;
+        frontier = next.iter().map(|&i| procs[i].0).collect();
     }
     out
+}
+
+/// Procesos descendientes de `root`, en orden de cercania (hijos, nietos...).
+fn descendants(root: u32) -> Vec<u32> {
+    let procs = snapshot();
+    descendants_in(&procs, root)
+        .into_iter()
+        .map(|i| procs[i].0)
+        .collect()
+}
+
+/// Corre `exe` (ej. "claude.exe", sin distinguir mayusculas) dentro de `root`.
+pub fn runs(root: u32, exe: &str) -> bool {
+    let procs = snapshot();
+    descendants_in(&procs, root).into_iter().any(|i| {
+        let w = &procs[i].2;
+        let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..n]).eq_ignore_ascii_case(exe)
+    })
 }
 
 unsafe fn read<T: Copy>(h: isize, addr: usize) -> Option<T> {
@@ -297,6 +320,22 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let all = tree_cwds(std::process::id());
         child.kill().ok();
+        child.wait().ok();
         assert!(all.iter().any(|p| norm(p) == norm(&dir)), "{all:?}");
+    }
+
+    #[test]
+    fn detecta_exe_hijo() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let me = std::process::id();
+        let hay = runs(me, "PING.EXE");
+        child.kill().ok();
+        child.wait().ok();
+        assert!(hay);
+        assert!(!runs(me, "claude.exe"));
     }
 }

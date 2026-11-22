@@ -2,7 +2,9 @@
 
 mod bar;
 mod boxdraw;
+mod claude;
 mod config;
+mod crash;
 mod font;
 mod input;
 mod link;
@@ -28,6 +30,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
 use clipboard_win::formats;
@@ -40,7 +43,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use winit::window::{CursorIcon, Icon, ResizeDirection, UserAttentionType, Window, WindowId};
 
-use crate::bar::{Hit, Layout, SearchView, TabInfo};
+use crate::bar::{Hit, Layout, Mark, SearchView, TabInfo};
 use crate::config::Config;
 use crate::font::Fonts;
 use crate::render::{Renderer, mix};
@@ -48,10 +51,12 @@ use crate::render::{Renderer, mix};
 const TITLE: &str = "rayo";
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-/// Evento de una PTY, etiquetado con su pestaña.
-struct Ev {
-    tab: u64,
-    ev: TermEvent,
+/// Evento para el loop de winit, etiquetado con su pestaña.
+enum Ev {
+    /// De la PTY.
+    Term(u64, TermEvent),
+    /// Aviso de un hook de Claude Code (ver `claude`).
+    Claude(u64, claude::State),
 }
 
 /// Puente: eventos del hilo PTY -> loop de winit.
@@ -69,7 +74,7 @@ impl EventListener for Proxy {
         if matches!(ev, TermEvent::Wakeup) && self.wake.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.tx.send_event(Ev { tab: self.tab, ev });
+        let _ = self.tx.send_event(Ev::Term(self.tab, ev));
     }
 }
 
@@ -177,6 +182,27 @@ struct Tab {
     title: Option<String>,
     /// Sono la campana estando en segundo plano.
     alert: bool,
+    /// Lo que avisaron los hooks de Claude Code.
+    claude: claude::State,
+}
+
+impl Tab {
+    fn mark(&self) -> Mark {
+        match self.claude {
+            claude::State::Wait => Mark::Wait,
+            claude::State::Done => Mark::Done,
+            claude::State::Working => Mark::Working,
+            claude::State::Off if self.alert => Mark::Alert,
+            claude::State::Off => Mark::None,
+        }
+    }
+
+    /// El usuario ya vio la pestaña: "termino" deja de marcarse.
+    fn seen(&mut self) {
+        if self.claude == claude::State::Done {
+            self.claude = claude::State::Off;
+        }
+    }
 }
 
 impl Drop for Tab {
@@ -236,7 +262,7 @@ struct Win {
     redraw_at: Option<Instant>,
     editor: Option<String>,
     /// Link bajo el mouse con Ctrl apretado.
-    link: Option<link::Found>,
+    link: Option<link::Link>,
     /// Celda (col, fila, offset) donde se calculo `link`.
     link_at: Option<(usize, usize, usize)>,
     /// Carpetas del arbol de procesos de la pestaña (perezosas, ver `link::Bases`).
@@ -289,7 +315,11 @@ impl Win {
             shell: Some(tty::Shell::new(shell_cmdline(&self.shell), Vec::new())),
             working_directory: cwd,
             drain_on_exit: false,
-            env: HashMap::from([("TERM_PROGRAM".to_string(), "rayo".to_string())]),
+            env: HashMap::from([
+                ("TERM_PROGRAM".to_string(), "rayo".to_string()),
+                ("RAYO_PIPE".to_string(), claude::pipe_name()),
+                ("RAYO_TAB".to_string(), id.to_string()),
+            ]),
             escape_args: false,
         };
         let pty = tty::new(&opts, self.wsize(), id)?;
@@ -305,6 +335,7 @@ impl Win {
             wake,
             title: None,
             alert: false,
+            claude: claude::State::Off,
         });
         self.select(self.tabs.len() - 1);
         Ok(())
@@ -352,6 +383,7 @@ impl Win {
         }
         self.active = i;
         self.tabs[i].alert = false;
+        self.tabs[i].seen();
         self.selecting = false;
         self.pressed = None;
         self.r.force_full = true;
@@ -786,7 +818,7 @@ impl Win {
                 .iter()
                 .map(|t| TabInfo {
                     title: t.title.as_deref().unwrap_or(&self.default_title),
-                    alert: t.alert,
+                    mark: t.mark(),
                 })
                 .collect();
             let hover = if self.bar_press != Hit::None {
@@ -823,6 +855,17 @@ impl Win {
         }
         if self.search.is_some() && self.search_key(&ev) {
             return;
+        }
+        // Esc interrumpe a Claude Code sin que corra el hook Stop.
+        if ev.logical_key == Key::Named(NamedKey::Escape) {
+            let a = self.active;
+            if matches!(
+                self.tabs[a].claude,
+                claude::State::Working | claude::State::Wait
+            ) {
+                self.tabs[a].claude = claude::State::Off;
+                self.bar_dirty = true;
+            }
         }
         let (ctrl, shift, alt) = (
             self.mods.control_key(),
@@ -883,6 +926,13 @@ impl Win {
                     // Ctrl+W cierra la pestaña, como en el navegador
                     // (se pierde el ^W "borrar palabra" de bash/readline).
                     Some(KeyCode::KeyW) => return self.close_tab(self.active),
+                    // Claude Code deshace con Ctrl+_; ^Z no le hace nada en Windows.
+                    Some(KeyCode::KeyZ)
+                        if self.tab().pid.is_some_and(|p| win32::runs(p, "claude.exe")) =>
+                    {
+                        self.scroll_bottom();
+                        return self.send(&b""[..]);
+                    }
                     _ => {}
                 }
             }
@@ -1024,16 +1074,10 @@ impl Win {
     }
 
     /// (columna, caracter) de una fila visible.
-    fn row_cells(&self, row: usize) -> Vec<(usize, char)> {
-        let term = self.tab().term.lock();
-        let off = term.grid().display_offset() as i32;
-        search::row(&term, row as i32 - off, false)
-    }
-
     fn clear_link(&mut self) {
         self.link = None;
         self.link_at = None;
-        if self.r.link.take().is_some() {
+        if !std::mem::take(&mut self.r.link).is_empty() {
             self.window.request_redraw();
         }
     }
@@ -1060,16 +1104,34 @@ impl Win {
             return;
         }
         self.link_at = Some((col, row, off));
-        let cells = self.row_cells(row);
+        // La fila del mouse y hasta 3 vecinas por lado: el link puede seguir ahi.
+        let first = row.saturating_sub(3);
+        let rows: Vec<link::Row> = {
+            let term = self.tab().term.lock();
+            let (cols, off) = (term.columns(), off as i32);
+            (first..(row + 4).min(term.screen_lines()))
+                .map(|r| {
+                    let line = Line(r as i32 - off);
+                    link::Row {
+                        cells: search::row(&term, line.0, false),
+                        wrapped: term.grid()[line][Column(cols - 1)]
+                            .flags
+                            .contains(Flags::WRAPLINE),
+                    }
+                })
+                .collect()
+        };
         let pid = self.tab().pid;
         let bases = self.link_bases.get_or_insert_with(|| link::Bases::new(pid));
-        self.link = link::find(&cells, col, bases);
-        let span = self.link.as_ref().map(|f| (row, f.start, f.end));
-        if span != self.r.link {
-            self.r.link = span;
+        self.link = link::find_wrapped(&rows, row - first, col, self.r.cols, bases);
+        let spans: Vec<_> = self.link.as_ref().map_or(Vec::new(), |l| {
+            l.spans.iter().map(|&(k, a, b)| (first + k, a, b)).collect()
+        });
+        if spans != self.r.link {
+            self.r.link = spans;
             self.window.request_redraw();
         }
-        self.set_cursor(if span.is_some() {
+        self.set_cursor(if self.link.is_some() {
             CursorIcon::Pointer
         } else {
             CursorIcon::Text
@@ -1361,6 +1423,19 @@ impl Win {
         }
     }
 
+    fn on_claude(&mut self, id: u64, st: claude::State) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.tabs[i].claude = st;
+        // Termino a la vista: no hace falta marcarlo.
+        if i == self.active && self.focused {
+            self.tabs[i].seen();
+        }
+        self.bar_dirty = true;
+        self.window.request_redraw();
+    }
+
     fn on_term_event(&mut self, id: u64, ev: TermEvent) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
@@ -1557,7 +1632,10 @@ impl ApplicationHandler<Ev> for App {
         let Some(w) = self.win.as_mut().filter(|w| !w.exit) else {
             return;
         };
-        w.on_term_event(ev.tab, ev.ev);
+        match ev {
+            Ev::Term(tab, ev) => w.on_term_event(tab, ev),
+            Ev::Claude(tab, st) => w.on_claude(tab, st),
+        }
         if w.exit {
             el.exit();
         }
@@ -1585,6 +1663,11 @@ impl ApplicationHandler<Ev> for App {
             }
             WindowEvent::Focused(f) => {
                 w.focused = f;
+                if f {
+                    let a = w.active;
+                    w.tabs[a].seen();
+                    w.bar_dirty = true;
+                }
                 let mut t = w.tab().term.lock();
                 t.is_focused = f;
                 let report = t.mode().contains(TermMode::FOCUS_IN_OUT);
@@ -1641,6 +1724,11 @@ impl ApplicationHandler<Ev> for App {
 }
 
 fn main() {
+    crash::install();
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--hook") {
+        return claude::hook(&args.next().unwrap_or_default());
+    }
     let mut cfg = config::load();
     let fresh = std::env::args_os().skip(1).any(|a| a == "--new");
     let mut asked_dir = false;
@@ -1669,6 +1757,10 @@ fn main() {
         .build()
         .expect("event loop");
     let proxy = el.create_proxy();
+    let tx = proxy.clone();
+    claude::serve(move |tab, st| {
+        let _ = tx.send_event(Ev::Claude(tab, st));
+    });
     let mut app = App {
         cfg,
         proxy,

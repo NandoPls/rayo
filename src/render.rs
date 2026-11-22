@@ -199,8 +199,8 @@ pub struct Renderer {
     pub selection_bg: u32,
     pub force_full: bool,
     /// Link bajo el mouse con Ctrl: (fila en pantalla, col inicio, col fin).
-    pub link: Option<(usize, usize, usize)>,
-    last_link: Option<(usize, usize, usize)>,
+    pub link: Vec<(usize, usize, usize)>,
+    last_link: Vec<(usize, usize, usize)>,
     last_sel: Option<SelectionRange>,
     dirty: Vec<bool>,
     /// Filas de pantalla (y0, y1) tapadas por el panel de configuracion: se
@@ -218,7 +218,7 @@ impl Renderer {
             pad: 0,
             top: 0,
             scale: 1.0,
-            theme: Theme::new(cfg.bg, cfg.fg, cfg.cursor),
+            theme: Theme::new(cfg.bg, cfg.fg, cfg.cursor, cfg.ansi[2], cfg.ansi[3]),
             width: 0,
             height: 0,
             cols: 2,
@@ -226,8 +226,8 @@ impl Renderer {
             palette: build_palette(cfg),
             selection_bg: cfg.selection,
             force_full: true,
-            link: None,
-            last_link: None,
+            link: Vec::new(),
+            last_link: Vec::new(),
             last_sel: None,
             dirty: Vec::new(),
             overlay: None,
@@ -237,7 +237,7 @@ impl Renderer {
 
     /// Cambio de tema en vivo.
     pub fn set_colors(&mut self, cfg: &Config) {
-        self.theme = Theme::new(cfg.bg, cfg.fg, cfg.cursor);
+        self.theme = Theme::new(cfg.bg, cfg.fg, cfg.cursor, cfg.ansi[2], cfg.ansi[3]);
         self.palette = build_palette(cfg);
         self.selection_bg = cfg.selection;
         self.force_full = true;
@@ -318,12 +318,12 @@ impl Renderer {
             full = true;
         }
         if self.link != self.last_link {
-            for (row, ..) in [self.link, self.last_link].into_iter().flatten() {
+            for &(row, ..) in self.link.iter().chain(&self.last_link) {
                 if let Some(d) = self.dirty.get_mut(row) {
                     *d = true;
                 }
             }
-            self.last_link = self.link;
+            self.last_link.clone_from(&self.link);
         }
         if let Some((y0, y1)) = self.overlay
             && (full || std::mem::take(&mut self.overlay_dirty) || self.dirty.iter().any(|&d| d))
@@ -462,10 +462,10 @@ impl Renderer {
                 }
             }
         }
-        if let Some((row, c0, c1)) = self.link
-            && self.dirty.get(row).copied().unwrap_or(false)
-            && c0 <= c1
-        {
+        for &(row, c0, c1) in &self.link {
+            if !self.dirty.get(row).copied().unwrap_or(false) || c0 > c1 {
+                continue;
+            }
             let y = (top + pad + row * ch) as i32;
             cv.set_clip_rows(y, y + ch as i32);
             let uy = y + (self.fonts.baseline + 1 + thin / 2).min(ch as i32 - thin);
@@ -632,17 +632,25 @@ mod tests {
             "normal \x1b[3mitálica con g y j\x1b[0m \x1b[1;3mnegrita itálica\x1b[0m\r\n  ⎿  src/main.rs:120:5 abre en VS Code\r\n● Update(src/link.rs)\r\n"
                 .as_bytes(),
         );
-        r.link = Some((1, 5, 21));
+        r.link = vec![(1, 5, 21)];
         let mut buf = vec![0u32; w * h];
         r.draw(&mut buf, &mut term, true, true);
         let tabs = [
             TabInfo {
                 title: "pwsh",
-                alert: false,
+                mark: bar::Mark::Working,
             },
             TabInfo {
                 title: "✳ Claude Code",
-                alert: true,
+                mark: bar::Mark::Alert,
+            },
+            TabInfo {
+                title: "permiso",
+                mark: bar::Mark::Wait,
+            },
+            TabInfo {
+                title: "listo",
+                mark: bar::Mark::Done,
             },
         ];
         let sv = SearchView {

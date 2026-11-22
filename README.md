@@ -85,7 +85,10 @@ Windows Terminal trae un ConPTY más nuevo; rayo usa el del sistema.
   subrayan. Las rutas relativas se resuelven en la carpeta real del proceso que
   corre en la pestaña (Claude Code, el shell...), leída del propio proceso: no hace
   falta configurar el prompt. Imágenes, PDFs y carpetas se abren con la app de
-  Windows.
+  Windows. Rutas y URLs partidas en varias filas (por el ancho de la ventana o
+  porque Claude las corta en el borde) se detectan enteras.
+- **Ctrl+Z deshace en Claude Code**: si la pestaña tiene `claude.exe` corriendo,
+  Ctrl+Z manda Ctrl+_ (el deshacer de Claude). En el resto, Ctrl+Z normal.
 - **Shift+Enter = salto de línea** en el prompt de Claude (manda `ESC CR`), sin `/terminal-setup`.
 - **Aviso en la barra de tareas**: si llega un BEL con la ventana sin foco, el ícono parpadea.
   Útil cuando Claude termina o pide permiso. Para eso, en Claude Code poner las
@@ -96,6 +99,21 @@ Windows Terminal trae un ConPTY más nuevo; rayo usa el del sistema.
 - **Arrastrar archivos** a la ventana pega su ruta (Claude Code abre imágenes así).
 - **Punto naranja en la pestaña** cuando una sesión en segundo plano hace sonar la
   campana (Claude terminó o pide permiso).
+- **Estado de Claude en la pestaña** (con los hooks de abajo): anillo = trabajando,
+  punto amarillo = pide permiso, punto verde = terminó y no lo viste. Los hooks
+  corren `rayo.exe --hook <estado>`, que avisa a la ventana por un named pipe local
+  (rechaza clientes remotos); fuera de rayo no hacen nada. En
+  `~/.claude/settings.json`:
+
+  ```json
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "C:/Users/TU_USUARIO/AppData/Local/Programs/rayo/rayo.exe --hook working" }] }],
+    "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": ".../rayo.exe --hook working" }] }],
+    "Notification": [{ "matcher": "permission_prompt|elicitation_dialog", "hooks": [{ "type": "command", "command": ".../rayo.exe --hook wait" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": ".../rayo.exe --hook done" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": ".../rayo.exe --hook off" }] }]
+  }
+  ```
 - **Cajas y bloques dibujados a mano**: `╭─╮│╰╯`, `▐▛███▜▌`, braille de spinners y
   separadores powerline encajan pixel-perfect, sin huecos entre líneas.
 - **Itálica** (sintética, sin cargar otra fuente): el texto que Claude pone en
@@ -113,6 +131,10 @@ Ver [`rayo.conf.example`](rayo.conf.example).
 ## Cómo funciona
 
 - `alacritty_terminal`: parser VT, grilla, scrollback, selección, ConPTY.
+- `install.ps1` pone junto al exe `conpty.dll` + `OpenConsole.exe` del paquete NuGet
+  oficial de Microsoft (verifica la firma): ~10–25% más rápido con salida grande que
+  el ConPTY de Windows. `-NoConpty` para no usarlos.
+- Si rayo se cae por un error, lo anota en `%APPDATA%\rayo\crash.log` y lo avisa.
 - Sin marco de Windows: barra propia con pestañas y botones dibujada en el mismo
   framebuffer. Esquinas redondeadas y borde vía DWM en Windows 11.
 - Cada pestaña es una `Term` + ConPTY con su propio hilo; las de fondo no dibujan.
@@ -131,9 +153,7 @@ Ver [`rayo.conf.example`](rayo.conf.example).
 
 ## Pendiente
 
-- Estado detallado de cada sesión de Claude (trabajando / esperando / libre) vía hooks.
-- ConPTY nuevo (`conpty.dll` + `OpenConsole.exe`) junto al exe.
-- Rutas partidas en dos líneas (hoy el link se detecta dentro de una sola fila).
+- Nada urgente.
 
 ## Licencia
 

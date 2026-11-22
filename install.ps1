@@ -4,18 +4,23 @@ Instala rayo para el usuario actual (sin admin):
   - copia a %LOCALAPPDATA%\Programs\rayo\rayo.exe
   - acceso en el menu Inicio (buscar "rayo") y Win+R -> rayo
   - "Abrir en rayo" en el menu contextual de carpetas (Mostrar mas opciones en Windows 11)
+  - conpty.dll + OpenConsole.exe nuevos de Microsoft (NuGet, firma verificada):
+    la salida grande va ~10-25% mas rapido que con el ConPTY de Windows
 
   .\install.ps1                 compilar e instalar / actualizar
   .\install.ps1 -NoContextMenu  sin menu contextual
+  .\install.ps1 -NoConpty       usar el ConPTY de Windows (quita conpty.dll si estaba)
   .\install.ps1 -Uninstall      quitar todo (la config en %APPDATA%\rayo se conserva)
 #>
-param([switch]$Uninstall, [switch]$NoBuild, [switch]$NoContextMenu)
+param([switch]$Uninstall, [switch]$NoBuild, [switch]$NoContextMenu, [switch]$NoConpty)
 $ErrorActionPreference = 'Stop'
 if (-not $env:LOCALAPPDATA -or -not $env:APPDATA) { throw 'LOCALAPPDATA/APPDATA no definidos' }
 
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\rayo'
 $exe = Join-Path $dir 'rayo.exe'
 $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'rayo.lnk'
+$conptyVer = '1.25.261109001'
+$conptyFiles = @('conpty.dll', 'OpenConsole.exe')
 $appPaths = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\rayo.exe'
 $menus = @(
   @{ Key = 'HKCU:\Software\Classes\Directory\Background\shell\rayo'; Arg = '%V' },
@@ -24,12 +29,46 @@ $menus = @(
 
 function Remove-Menus { foreach ($m in $menus) { if (Test-Path $m.Key) { Remove-Item $m.Key -Recurse -Force } } }
 
+# Un archivo en uso (rayo abierto, OpenConsole de cada pestana) no se puede
+# borrar, pero Windows deja renombrarlo: se aparta como .old y se limpia despues.
+function Move-Aside($path) {
+  if (Test-Path $path) {
+    Rename-Item $path "$(Split-Path $path -Leaf).$([DateTime]::Now.Ticks).old" -Force
+  }
+}
+
+# conpty.dll + OpenConsole.exe del paquete NuGet oficial, en cache bajo target\.
+function Get-Conpty {
+  $cache = Join-Path $PSScriptRoot "target\conpty\$conptyVer"
+  $dll = Join-Path $cache 'conpty.dll'
+  $oc = Join-Path $cache 'OpenConsole.exe'
+  if (-not ((Test-Path $dll) -and (Test-Path $oc))) {
+    $tmp = Join-Path $cache 'pkg'
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $zip = Join-Path $cache 'pkg.zip'
+    $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/$conptyVer/microsoft.windows.console.conpty.$conptyVer.nupkg"
+    Invoke-WebRequest $url -OutFile $zip -UseBasicParsing
+    Expand-Archive $zip $tmp -Force
+    Copy-Item (Join-Path $tmp 'runtimes\win-x64\native\conpty.dll') $dll
+    Copy-Item (Join-Path $tmp 'build\native\runtimes\x64\OpenConsole.exe') $oc
+    Remove-Item $tmp, $zip -Recurse -Force
+  }
+  foreach ($f in $dll, $oc) {
+    $sig = Get-AuthenticodeSignature $f
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') {
+      Remove-Item $f -Force
+      throw "$f no tiene firma valida de Microsoft"
+    }
+  }
+  @($dll, $oc)
+}
+
 if ($Uninstall) {
   if (Test-Path $lnk) { Remove-Item $lnk -Force }
   if (Test-Path $appPaths) { Remove-Item $appPaths -Recurse -Force }
   Remove-Menus
-  if (Test-Path $exe) { Remove-Item $exe -Force }
-  if (Test-Path "$exe.old") { Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue }
+  foreach ($f in @('rayo.exe') + $conptyFiles) { Move-Aside (Join-Path $dir $f) }
+  Get-ChildItem $dir -Filter '*.old' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
   if ((Test-Path $dir) -and -not (Get-ChildItem $dir)) { Remove-Item $dir -Force }
   'rayo desinstalado. La config en %APPDATA%\rayo se conserva.'
   return
@@ -62,14 +101,20 @@ if (-not (Test-Path $src)) { throw "No existe $src (compilar primero)" }
 
 New-Item -ItemType Directory -Force $dir | Out-Null
 # Copias viejas que ya no esten en uso.
-Get-ChildItem $dir -Filter 'rayo*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
-if (Test-Path $exe) {
-  # Si rayo esta abierto el exe esta bloqueado, pero Windows deja renombrarlo.
-  # Nombre unico: una copia .old anterior puede seguir abierta en otra ventana.
-  Rename-Item $exe "rayo.$([DateTime]::Now.Ticks).old" -Force
-}
+Get-ChildItem $dir -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+Move-Aside $exe
 Copy-Item $src $exe
-Get-ChildItem $dir -Filter 'rayo*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+if ($NoConpty) {
+  foreach ($f in $conptyFiles) { Move-Aside (Join-Path $dir $f) }
+} else {
+  foreach ($f in Get-Conpty) {
+    $dst = Join-Path $dir (Split-Path $f -Leaf)
+    if ((Test-Path $dst) -and (Get-FileHash $dst).Hash -eq (Get-FileHash $f).Hash) { continue }
+    Move-Aside $dst
+    Copy-Item $f $dst
+  }
+}
+Get-ChildItem $dir -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
 
 $ws = New-Object -ComObject WScript.Shell
 $s = $ws.CreateShortcut($lnk)
@@ -96,4 +141,5 @@ if ($NoContextMenu) {
 
 $kb = [math]::Round((Get-Item $exe).Length / 1KB)
 "rayo instalado: $exe ($kb KB)"
+if (-not $NoConpty) { "ConPTY $conptyVer junto al exe (-NoConpty para usar el de Windows)" }
 'Buscalo como "rayo" en Inicio o con Win+R. Para anclarlo: click derecho > Anclar a la barra de tareas.'

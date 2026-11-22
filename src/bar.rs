@@ -39,10 +39,13 @@ pub struct Theme {
     pub active: u32,
     pub strong: u32,
     pub accent: u32,
+    /// Verde y amarillo de la paleta (estado de Claude Code).
+    pub ok: u32,
+    pub warn: u32,
 }
 
 impl Theme {
-    pub fn new(bg: u32, fg: u32, accent: u32) -> Theme {
+    pub fn new(bg: u32, fg: u32, accent: u32, ok: u32, warn: u32) -> Theme {
         let m = |a| mix(bg, fg, a);
         Theme {
             bg,
@@ -52,6 +55,8 @@ impl Theme {
             active: m(26),
             strong: m(48),
             accent,
+            ok,
+            warn,
         }
     }
 }
@@ -63,10 +68,23 @@ pub struct SearchView<'a> {
     pub failed: bool,
 }
 
+/// Marca antes del titulo de una pestaña.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    /// Sono la campana estando en segundo plano.
+    Alert,
+    /// Claude Code trabajando: anillo.
+    Working,
+    /// Claude Code pide permiso o respuesta: punto amarillo.
+    Wait,
+    /// Claude Code termino y no se vio: punto verde.
+    Done,
+}
+
 pub struct TabInfo<'a> {
     pub title: &'a str,
-    /// Sono la campana estando en segundo plano.
-    pub alert: bool,
+    pub mark: Mark,
 }
 
 pub struct Layout {
@@ -266,9 +284,27 @@ pub fn draw(
         }
         let mut tx = x + l.px(10.0);
         let mut tw = w - l.px(20.0);
-        if info.alert {
+        if info.mark != Mark::None {
             let d = l.px(7.0);
-            cv.round_rect(tx, y + (h - d) / 2, d, d, d as f32 / 2.0, th.accent);
+            let (dx, dy, rd) = (tx, y + (h - d) / 2, d as f32 / 2.0);
+            match info.mark {
+                Mark::Working => {
+                    // Anillo: punto de acento con el centro del color de la pestaña.
+                    let bg = if is_active {
+                        th.active
+                    } else if hovered {
+                        th.hover
+                    } else {
+                        th.bg
+                    };
+                    let b = (ti + 1).max(2);
+                    cv.round_rect(dx, dy, d, d, rd, th.accent);
+                    cv.round_rect(dx + b, dy + b, d - 2 * b, d - 2 * b, rd - b as f32, bg);
+                }
+                Mark::Wait => cv.round_rect(dx, dy, d, d, rd, th.warn),
+                Mark::Done => cv.round_rect(dx, dy, d, d, rd, th.ok),
+                _ => cv.round_rect(dx, dy, d, d, rd, th.accent),
+            }
             tx += d + l.px(6.0);
             tw -= d + l.px(6.0);
         }
