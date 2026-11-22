@@ -12,6 +12,8 @@ pub struct Config {
     /// Linea de comando completa del shell.
     pub shell: String,
     pub cwd: Option<PathBuf>,
+    /// Editor para Ctrl+click en rutas: plantilla con {file}, {line}, {col}.
+    pub editor: Option<String>,
     /// Padding en px logicos.
     pub padding: f32,
     pub scrollback: usize,
@@ -31,6 +33,7 @@ impl Default for Config {
             font_size: 12.0,
             shell: default_shell(),
             cwd: None,
+            editor: None,
             padding: 6.0,
             scrollback: 10_000,
             columns: 120,
@@ -87,12 +90,15 @@ pub fn load() -> Config {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        let raw = v;
         let (k, v) = (k.trim(), v.trim().trim_matches('"'));
         match k {
             "font" => c.font = Some(v.to_string()),
             "font_size" => c.font_size = v.parse().unwrap_or(c.font_size).clamp(4.0, 72.0),
             "shell" => c.shell = v.to_string(),
             "cwd" => c.cwd = Some(PathBuf::from(v)),
+            // Sin quitar comillas: la plantilla las usa para rutas con espacios.
+            "editor" => c.editor = Some(raw.trim().to_string()).filter(|s| !s.is_empty()),
             "padding" => c.padding = v.parse().unwrap_or(c.padding),
             "scrollback" => c.scrollback = v.parse().unwrap_or(c.scrollback),
             "columns" => c.columns = v.parse().unwrap_or(c.columns).max(10),

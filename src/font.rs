@@ -217,9 +217,19 @@ impl Fonts {
     }
 
     pub fn glyph(&mut self, c: char, bold: bool, wide: bool) -> Option<&Glyph> {
-        let key = (c, bold as u8 | (wide as u8) << 1);
+        self.glyph_styled(c, bold, false, wide)
+    }
+
+    pub fn glyph_styled(&mut self, c: char, bold: bool, italic: bool, wide: bool) -> Option<&Glyph> {
+        let key = (c, bold as u8 | (wide as u8) << 1 | (italic as u8) << 2);
         if !self.cache.contains_key(&key) {
-            let g = self.rasterize(c, bold, wide);
+            let g = self.rasterize(c, bold, wide).map(|g| {
+                if italic {
+                    oblique(g, self.baseline)
+                } else {
+                    g
+                }
+            });
             self.cache.insert(key, g);
         }
         self.cache.get(&key).and_then(Option::as_ref)
@@ -289,5 +299,42 @@ impl Fonts {
             h,
             data,
         })
+    }
+}
+
+/// Itálica sintetica: inclina el glifo ~11° respecto de la linea base, con
+/// desplazamiento subpixel por fila. Sin fuente itálica aparte (sin RAM extra).
+fn oblique(g: Glyph, baseline: i32) -> Glyph {
+    const K: f32 = 0.2;
+    if g.w == 0 || g.h == 0 {
+        return g;
+    }
+    let shift = |row: usize| (baseline - (g.top + row as i32)) as f32 * K - 0.5 * K;
+    let lo = (0..g.h).map(shift).fold(f32::MAX, f32::min).floor();
+    let hi = (0..g.h).map(shift).fold(f32::MIN, f32::max);
+    let w = g.w + (hi - lo).ceil() as usize + 1;
+    let mut data = vec![0u8; w * g.h];
+    for row in 0..g.h {
+        let s = shift(row) - lo;
+        let (si, f) = (s.floor() as usize, s.fract());
+        let src = &g.data[row * g.w..(row + 1) * g.w];
+        let dst = &mut data[row * w..(row + 1) * w];
+        for (x, &a) in src.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let a = a as f32;
+            let p = &mut dst[x + si];
+            *p = (*p as f32 + a * (1.0 - f)).min(255.0) as u8;
+            let q = &mut dst[x + si + 1];
+            *q = (*q as f32 + a * f).min(255.0) as u8;
+        }
+    }
+    Glyph {
+        left: g.left + lo as i32,
+        top: g.top,
+        w,
+        h: g.h,
+        data,
     }
 }

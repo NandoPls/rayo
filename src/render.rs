@@ -12,7 +12,7 @@ use alacritty_terminal::term::{Term, TermDamage, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use softbuffer::Rect;
 
-use crate::bar::{self, Hit, Layout, TabInfo, Theme};
+use crate::bar::{self, Hit, Layout, SearchView, TabInfo, Theme};
 use crate::boxdraw;
 use crate::config::Config;
 use crate::font::{Fonts, Glyph};
@@ -188,6 +188,9 @@ pub struct Renderer {
     pub palette: [u32; 269],
     pub selection_bg: u32,
     pub force_full: bool,
+    /// Link bajo el mouse con Ctrl: (fila en pantalla, col inicio, col fin).
+    pub link: Option<(usize, usize, usize)>,
+    last_link: Option<(usize, usize, usize)>,
     last_sel: Option<SelectionRange>,
     dirty: Vec<bool>,
 }
@@ -208,6 +211,8 @@ impl Renderer {
             palette: build_palette(cfg),
             selection_bg: cfg.selection,
             force_full: true,
+            link: None,
+            last_link: None,
             last_sel: None,
             dirty: Vec::new(),
         }
@@ -286,6 +291,14 @@ impl Renderer {
         if content.selection != self.last_sel {
             self.last_sel = content.selection;
             full = true;
+        }
+        if self.link != self.last_link {
+            for (row, ..) in [self.link, self.last_link].into_iter().flatten() {
+                if let Some(d) = self.dirty.get_mut(row) {
+                    *d = true;
+                }
+            }
+            self.last_link = self.link;
         }
         if full {
             self.dirty.iter_mut().for_each(|d| *d = true);
@@ -371,7 +384,8 @@ impl Renderer {
                 && !boxdraw::draw(&mut cv, c, x, y, w, ch as i32, fg)
             {
                 let bold = cell.flags.contains(Flags::BOLD);
-                if let Some(g) = self.fonts.glyph(c, bold, wide) {
+                let italic = cell.flags.contains(Flags::ITALIC);
+                if let Some(g) = self.fonts.glyph_styled(c, bold, italic, wide) {
                     cv.glyph(x + g.left, y + g.top, g, fg);
                 }
             }
@@ -408,6 +422,16 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if let Some((row, c0, c1)) = self.link
+            && self.dirty.get(row).copied().unwrap_or(false)
+            && c0 <= c1
+        {
+            let y = (top + pad + row * ch) as i32;
+            cv.set_clip_rows(y, y + ch as i32);
+            let uy = y + (self.fonts.baseline + 1 + thin / 2).min(ch as i32 - thin);
+            let x = (pad + c0 * cw) as i32;
+            cv.fill(x, uy, ((c1 - c0 + 1) * cw) as i32, thin, self.theme.accent);
         }
         cv.full_clip();
 
@@ -464,13 +488,14 @@ impl Renderer {
         active: usize,
         hover: Hit,
         maximized: bool,
+        search: Option<&SearchView>,
     ) -> Option<Rect> {
         let h = self.top.min(self.height);
         let (w, hh) = (
             NonZeroU32::new(self.width as u32)?,
             NonZeroU32::new(h as u32)?,
         );
-        let layout = Layout::new(self.width, self.top, self.scale, tabs.len());
+        let layout = Layout::new(self.width, self.top, self.scale, tabs.len(), search.is_some());
         let mut cv = Canvas::new(buf, self.width, self.height);
         cv.set_clip_rows(0, h as i32);
         bar::draw(
@@ -482,6 +507,7 @@ impl Renderer {
             active,
             hover,
             maximized,
+            search,
         );
         Some(Rect {
             x: 0,
@@ -489,5 +515,56 @@ impl Renderer {
             width: w,
             height: hh,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    /// Vuelca un frame a un .ppm para revisarlo a ojo:
+    /// `RAYO_DUMP=frame.ppm cargo test -- --ignored volcar_frame`
+    #[test]
+    #[ignore]
+    fn volcar_frame() {
+        let Some(out) = std::env::var_os("RAYO_DUMP") else {
+            return;
+        };
+        let cfg = Config::default();
+        let fonts = Fonts::new(None, 20.0);
+        let ui = fonts.derive(15.0);
+        let mut r = Renderer::new(fonts, ui, &cfg);
+        r.pad = 8;
+        r.top = bar::height(1.0);
+        let (w, h) = (900usize, 230usize);
+        r.resize(w as u32, h as u32);
+        let mut term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TermSize::new(r.cols, r.rows),
+            VoidListener,
+        );
+        let mut p: Processor = Processor::new();
+        p.advance(
+            &mut term,
+            "normal \x1b[3mitálica con g y j\x1b[0m \x1b[1;3mnegrita itálica\x1b[0m\r\n  ⎿  src/main.rs:120:5 abre en VS Code\r\n● Update(src/link.rs)\r\n"
+                .as_bytes(),
+        );
+        r.link = Some((1, 5, 21));
+        let mut buf = vec![0u32; w * h];
+        r.draw(&mut buf, &mut term, true, true);
+        let tabs = [
+            TabInfo { title: "pwsh", alert: false },
+            TabInfo { title: "✳ Claude Code", alert: true },
+        ];
+        let sv = SearchView { query: "rayo", failed: false };
+        r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, Some(&sv));
+        let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+        for px in buf {
+            ppm.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+        }
+        std::fs::write(out, ppm).unwrap();
     }
 }

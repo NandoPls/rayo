@@ -10,6 +10,12 @@
 # shell = pwsh.exe -NoLogo
 # cwd = D:\
 
+# Ctrl+click en rutas archivo:linea. Default: VS Code (code.cmd) si esta en PATH;
+# si no, la app predeterminada de Windows. Plantilla con {file}, {line}, {col}.
+# Si el programa es .cmd/.bat, escribir la extension.
+# editor = code.cmd -g {file}:{line}:{col}
+# editor = "C:\Program Files\Notepad++\notepad++.exe" -n{line} "{file}"
+
 # padding = 6
 # scrollback = 10000
 # columns = 120

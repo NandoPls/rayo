@@ -52,6 +52,13 @@ impl Theme {
     }
 }
 
+/// Caja de busqueda (Ctrl+Shift+F) dibujada sobre el lado derecho de la barra.
+pub struct SearchView<'a> {
+    pub query: &'a str,
+    /// No hay coincidencias.
+    pub failed: bool,
+}
+
 pub struct TabInfo<'a> {
     pub title: &'a str,
     /// Sono la campana estando en segundo plano.
@@ -66,10 +73,11 @@ pub struct Layout {
     /// x del primer boton de ventana; cada uno mide `bw`.
     btn: i32,
     bw: i32,
+    search: bool,
 }
 
 impl Layout {
-    pub fn new(width: usize, h: usize, s: f64, n: usize) -> Layout {
+    pub fn new(width: usize, h: usize, s: f64, n: usize, search: bool) -> Layout {
         let px = |v: f64| (v * s).round() as i32;
         let bw = px(46.0);
         let btn = width as i32 - 3 * bw;
@@ -89,7 +97,15 @@ impl Layout {
             new: (left + n as i32 * tw + px(2.0), new_w),
             btn,
             bw,
+            search,
         }
+    }
+
+    /// Caja de busqueda: (x, y, w, h).
+    fn search_box(&self) -> (i32, i32, i32, i32) {
+        let w = self.px(300.0).min(self.btn - self.px(16.0)).max(0);
+        let (_, y, _, h) = self.pill((0, 0));
+        (self.btn - self.px(8.0) - w, y, w, h)
     }
 
     fn px(&self, v: f64) -> i32 {
@@ -112,6 +128,12 @@ impl Layout {
         let (x, y) = (x as i32, y as i32);
         if y < 0 || y >= self.h {
             return Hit::None;
+        }
+        if self.search {
+            let (bx, _, bw, _) = self.search_box();
+            if x >= bx - self.px(6.0) && x < bx + bw {
+                return Hit::None;
+            }
         }
         if x >= self.btn {
             return match (x - self.btn) / self.bw.max(1) {
@@ -193,6 +215,7 @@ pub fn draw(
     active: usize,
     hover: Hit,
     maximized: bool,
+    search: Option<&SearchView>,
 ) {
     cv.fill(0, 0, l.width(), l.h, th.bg);
     let r = l.px(6.0) as f32;
@@ -271,5 +294,28 @@ pub fn draw(
             Hit::Max => outline(cv, cx - a, cy - a, 2 * a, 2 * a, ti, c),
             _ => cross(cv, cx, cy, a, t, c),
         }
+    }
+
+    if let Some(sv) = search {
+        let (x, y, w, h) = l.search_box();
+        // Tapa pestañas que queden debajo.
+        cv.fill(x - l.px(6.0), 0, w + l.px(6.0), l.h, th.bg);
+        cv.round_rect(x, y, w, h, r, th.active);
+        cv.round_rect(x, y + h - ti.max(2), w, ti.max(2), 1.0, th.accent);
+        let ty = y + (h - ui.cell_h as i32) / 2;
+        let cw = ui.cell_w as i32;
+        let label = "Buscar ";
+        let lx = x + l.px(10.0);
+        text(cv, ui, label, lx, ty, w, th.dim);
+        let qx = lx + label.chars().count() as i32 * cw;
+        let max_q = (x + w - l.px(10.0) - qx).max(0);
+        let qc = if sv.failed { 0xe06c75 } else { th.fg };
+        // Si no cabe, mostrar el final de lo escrito.
+        let fit = (max_q / cw.max(1) - 1).max(0) as usize;
+        let n = sv.query.chars().count();
+        let shown: String = sv.query.chars().skip(n.saturating_sub(fit)).collect();
+        text(cv, ui, &shown, qx, ty, max_q, qc);
+        let caret_x = qx + shown.chars().map(|c| c.width().unwrap_or(0) as i32).sum::<i32>() * cw;
+        cv.fill(caret_x, ty, ti.max(1), ui.cell_h as i32, th.accent);
     }
 }

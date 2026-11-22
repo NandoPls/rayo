@@ -5,7 +5,9 @@ mod boxdraw;
 mod config;
 mod font;
 mod input;
+mod link;
 mod render;
+mod search;
 mod win32;
 
 use std::borrow::Cow;
@@ -32,10 +34,10 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, W
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, Window, WindowId};
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+use winit::window::{CursorIcon, Icon, ResizeDirection, UserAttentionType, Window, WindowId};
 
-use crate::bar::{Hit, Layout, TabInfo};
+use crate::bar::{Hit, Layout, SearchView, TabInfo};
 use crate::config::Config;
 use crate::font::Fonts;
 use crate::render::{Renderer, mix};
@@ -124,6 +126,8 @@ fn quote_path(p: &str) -> String {
 
 struct Tab {
     id: u64,
+    /// PID del shell (para leer su carpeta actual).
+    pid: Option<u32>,
     term: Arc<FairMutex<Term<Proxy>>>,
     notifier: Notifier,
     wake: Arc<AtomicBool>,
@@ -136,6 +140,15 @@ impl Drop for Tab {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
     }
+}
+
+/// Busqueda en el historial (Ctrl+Shift+F).
+#[derive(Default)]
+struct Search {
+    query: String,
+    /// Coincidencia actual: (inicio, fin).
+    m: Option<(Point, Point)>,
+    failed: bool,
 }
 
 struct Win {
@@ -178,6 +191,14 @@ struct Win {
     frame: Duration,
     last_frame: Option<Instant>,
     redraw_at: Option<Instant>,
+    editor: Option<String>,
+    /// Link bajo el mouse con Ctrl apretado.
+    link: Option<link::Found>,
+    /// Celda (col, fila, offset) donde se calculo `link`.
+    link_at: Option<(usize, usize, usize)>,
+    /// Carpetas del arbol de procesos de la pestaña (perezosas, ver `link::Bases`).
+    link_bases: Option<link::Bases>,
+    search: Option<Search>,
 }
 
 impl Win {
@@ -198,7 +219,7 @@ impl Win {
         }
     }
 
-    fn spawn_tab(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    fn spawn_tab(&mut self, cwd: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let id = self.next_id;
         self.next_id += 1;
         let wake = Arc::new(AtomicBool::new(false));
@@ -219,17 +240,19 @@ impl Win {
         term.lock().is_focused = self.focused;
         let opts = tty::Options {
             shell: Some(tty::Shell::new(self.shell.clone(), Vec::new())),
-            working_directory: self.cwd.clone(),
+            working_directory: cwd,
             drain_on_exit: false,
             env: HashMap::from([("TERM_PROGRAM".to_string(), "rayo".to_string())]),
             escape_args: false,
         };
         let pty = tty::new(&opts, self.wsize(), id)?;
+        let pid = pty.child_watcher().pid().map(|p| p.get());
         let pty_loop = PtyLoop::new(term.clone(), proxy, pty, false, false)?;
         let notifier = Notifier(pty_loop.channel());
         pty_loop.spawn();
         self.tabs.push(Tab {
             id,
+            pid,
             term,
             notifier,
             wake,
@@ -241,7 +264,17 @@ impl Win {
     }
 
     fn new_tab(&mut self) {
-        if let Err(e) = self.spawn_tab() {
+        self.open_tab(self.cwd.clone());
+    }
+
+    /// Pestaña nueva en la carpeta actual del shell de la pestaña activa.
+    fn duplicate_tab(&mut self) {
+        let cwd = self.tab().pid.and_then(win32::process_cwd).or(self.cwd.clone());
+        self.open_tab(cwd);
+    }
+
+    fn open_tab(&mut self, cwd: Option<PathBuf>) {
+        if let Err(e) = self.spawn_tab(cwd) {
             eprintln!("rayo: {e}");
         }
     }
@@ -250,6 +283,13 @@ impl Win {
         if i >= self.tabs.len() {
             return;
         }
+        if self.search.take().is_some()
+            && let Some(t) = self.tabs.get(self.active)
+        {
+            t.term.lock().selection = None;
+        }
+        self.clear_link();
+        self.link_bases = None;
         let changed = i != self.active;
         let report = |t: &Tab, on: bool| {
             let mut term = t.term.lock();
@@ -410,7 +450,14 @@ impl Win {
     }
 
     fn bar_hit(&self, x: f64, y: f64) -> Hit {
-        Layout::new(self.r.width, self.r.top, self.scale, self.tabs.len()).hit(x, y)
+        Layout::new(
+            self.r.width,
+            self.r.top,
+            self.scale,
+            self.tabs.len(),
+            self.search.is_some(),
+        )
+        .hit(x, y)
     }
 
     /// Borde para redimensionar (la ventana no tiene marco de Windows).
@@ -514,6 +561,11 @@ impl Win {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        // El contenido bajo el mouse pudo cambiar (salida nueva, scroll).
+        if self.mods.control_key() {
+            self.link_at = None;
+            self.update_link();
+        }
         let Ok(mut buf) = self.surface.buffer_mut() else {
             return;
         };
@@ -543,10 +595,18 @@ impl Win {
             } else {
                 self.hover
             };
-            rects.extend(
-                self.r
-                    .draw_bar(&mut buf, &infos, self.active, hover, self.maximized),
-            );
+            let sv = self.search.as_ref().map(|s| SearchView {
+                query: &s.query,
+                failed: s.failed,
+            });
+            rects.extend(self.r.draw_bar(
+                &mut buf,
+                &infos,
+                self.active,
+                hover,
+                self.maximized,
+                sv.as_ref(),
+            ));
         }
         if !rects.is_empty() {
             let _ = buf.present_with_damage(&rects);
@@ -555,6 +615,9 @@ impl Win {
 
     fn on_key(&mut self, ev: KeyEvent) {
         if ev.state != ElementState::Pressed {
+            return;
+        }
+        if self.search.is_some() && self.search_key(&ev) {
             return;
         }
         let (ctrl, shift, alt) = (
@@ -576,6 +639,8 @@ impl Win {
                     Some(KeyCode::KeyV) => return self.paste(),
                     Some(KeyCode::KeyN) => return new_window(),
                     Some(KeyCode::KeyT) => return self.new_tab(),
+                    Some(KeyCode::KeyD) => return self.duplicate_tab(),
+                    Some(KeyCode::KeyF) => return self.search_toggle(),
                     Some(KeyCode::KeyW) => return self.close_tab(self.active),
                     Some(KeyCode::Tab) => return self.cycle(-1),
                     _ => {}
@@ -622,10 +687,180 @@ impl Win {
                 _ => {}
             }
         }
+        if self.search.is_some() {
+            return;
+        }
         let app_cursor = self.tab().term.lock().mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = input::encode(&ev, self.mods, app_cursor) {
             self.scroll_bottom();
             self.send(bytes);
+        }
+    }
+
+    fn search_toggle(&mut self) {
+        if self.search.is_some() {
+            return self.search_close();
+        }
+        self.search = Some(Search::default());
+        self.bar_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn search_close(&mut self) {
+        if self.search.take().is_some() {
+            self.tab().term.lock().selection = None;
+            self.bar_dirty = true;
+            self.window.request_redraw();
+        }
+    }
+
+    /// Teclas mientras la busqueda esta abierta. `false` = seguir con los atajos.
+    fn search_key(&mut self, ev: &KeyEvent) -> bool {
+        let (ctrl, alt, shift) = (
+            self.mods.control_key(),
+            self.mods.alt_key(),
+            self.mods.shift_key(),
+        );
+        let Some(s) = self.search.as_mut() else {
+            return false;
+        };
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => self.search_close(),
+            Key::Named(NamedKey::Enter) => {
+                // Enter = mas arriba (mas antiguo), Shift+Enter = mas abajo.
+                self.search_step(Some(!shift));
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if ctrl {
+                    s.query.clear();
+                } else {
+                    s.query.pop();
+                }
+                self.search_update();
+            }
+            _ if ctrl && !alt && ev.physical_key == PhysicalKey::Code(KeyCode::KeyV) => {
+                let clip = clipboard_win::get_clipboard_string().unwrap_or_default();
+                s.query.push_str(clip.lines().next().unwrap_or(""));
+                self.search_update();
+            }
+            _ if ctrl || alt => return false,
+            Key::Named(NamedKey::PageUp | NamedKey::PageDown) if shift => return false,
+            _ => {
+                if let Some(t) = ev.text.as_ref().filter(|t| !t.chars().any(char::is_control)) {
+                    s.query.push_str(t);
+                    self.search_update();
+                }
+            }
+        }
+        true
+    }
+
+    fn search_input(&mut self, text: &str) {
+        if let Some(s) = self.search.as_mut() {
+            s.query.push_str(text);
+            self.search_update();
+        }
+    }
+
+    /// La consulta cambio: buscar de nuevo desde el final del historial.
+    fn search_update(&mut self) {
+        if let Some(s) = self.search.as_mut() {
+            s.m = None;
+        }
+        self.search_step(None);
+    }
+
+    /// `up`: None = desde el final; Some(true) = mas antiguo; Some(false) = mas nuevo.
+    fn search_step(&mut self, up: Option<bool>) {
+        let Some(s) = self.search.as_mut() else {
+            return;
+        };
+        let mut term = self.tabs[self.active].term.lock();
+        match search::Query::new(&s.query) {
+            Some(q) => {
+                let from = up.and(s.m.map(|m| m.0));
+                s.m = search::find(&term, &q, from, up.unwrap_or(true));
+                s.failed = s.m.is_none();
+            }
+            None => {
+                s.m = None;
+                s.failed = false;
+            }
+        }
+        term.selection = s.m.map(|(a, b)| {
+            let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
+            sel.update(b, Side::Right);
+            sel
+        });
+        if let Some((a, _)) = s.m {
+            term.scroll_to_point(a);
+        }
+        drop(term);
+        self.bar_dirty = true;
+        self.window.request_redraw();
+    }
+
+    /// (columna, caracter) de una fila visible.
+    fn row_cells(&self, row: usize) -> Vec<(usize, char)> {
+        let term = self.tab().term.lock();
+        let off = term.grid().display_offset() as i32;
+        search::row(&term, row as i32 - off, false)
+    }
+
+    fn clear_link(&mut self) {
+        self.link = None;
+        self.link_at = None;
+        if self.r.link.take().is_some() {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Con Ctrl apretado: subraya la URL o ruta existente bajo el mouse.
+    fn update_link(&mut self) {
+        let (x, y) = self.mouse;
+        let over_term = y >= self.r.top as f64 && self.edge(x, y).is_none();
+        if !self.mods.control_key() || !over_term || self.selecting || self.drag_tab.is_some() {
+            if self.link.is_some() {
+                self.clear_link();
+                self.set_cursor(if over_term {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Default
+                });
+            }
+            return;
+        }
+        let (col, row, _) = self.cell_at(x, y);
+        let off = self.tab().term.lock().grid().display_offset();
+        if self.link_at == Some((col, row, off)) {
+            return;
+        }
+        self.link_at = Some((col, row, off));
+        let cells = self.row_cells(row);
+        let pid = self.tab().pid;
+        let bases = self.link_bases.get_or_insert_with(|| link::Bases::new(pid));
+        self.link = link::find(&cells, col, bases);
+        let span = self.link.as_ref().map(|f| (row, f.start, f.end));
+        if span != self.r.link {
+            self.r.link = span;
+            self.window.request_redraw();
+        }
+        self.set_cursor(if span.is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Text
+        });
+    }
+
+    fn on_mods(&mut self, m: ModifiersState) {
+        let was_ctrl = self.mods.control_key();
+        self.mods = m;
+        if was_ctrl && !m.control_key() {
+            self.link_bases = None;
+        }
+        if was_ctrl != m.control_key() {
+            self.link_at = None;
+            self.update_link();
         }
     }
 
@@ -656,9 +891,12 @@ impl Win {
             self.set_cursor(CursorIcon::Default);
         } else {
             self.set_hover(Hit::None);
-            self.set_cursor(CursorIcon::Text);
+            if self.link.is_none() {
+                self.set_cursor(CursorIcon::Text);
+            }
             self.term_motion(x, y);
         }
+        self.update_link();
     }
 
     fn term_motion(&mut self, x: f64, y: f64) {
@@ -758,6 +996,16 @@ impl Win {
             }
             if y < self.r.top as f64 {
                 return self.on_bar_press(button, x, y);
+            }
+            // Ctrl+click: abrir link (antes que el modo mouse de la app).
+            if button == MouseButton::Left && self.mods.control_key() {
+                self.link_at = None;
+                self.update_link();
+                if let Some(f) = self.link.take() {
+                    link::open(&f.target, self.editor.as_deref());
+                    self.clear_link();
+                    return;
+                }
             }
         }
 
@@ -936,6 +1184,9 @@ impl App {
             .with_min_inner_size(LogicalSize::new(360.0, 160.0))
             .with_decorations(false)
             .with_undecorated_shadow(true)
+            // Icono embebido en el exe (assets/rayo.rc, ordinal 1): barra de tareas y Alt+Tab.
+            .with_window_icon(Icon::from_resource(1, None).ok())
+            .with_taskbar_icon(Icon::from_resource(1, None).ok())
             .with_visible(false);
         let window = Rc::new(el.create_window(attrs)?);
         scale = window.scale_factor();
@@ -993,11 +1244,16 @@ impl App {
             frame,
             last_frame: None,
             redraw_at: None,
+            editor: cfg.editor.clone(),
+            link: None,
+            link_at: None,
+            link_bases: None,
+            search: None,
         };
         w.set_scale(scale);
         w.r.resize(iw, ih);
         w.grid = (w.r.cols, w.r.rows);
-        w.spawn_tab()?;
+        w.spawn_tab(cfg.cwd.clone())?;
         // Primer frame antes de mostrar: sin destello blanco.
         w.redraw();
         w.window.set_visible(true);
@@ -1068,8 +1324,9 @@ impl ApplicationHandler<Ev> for App {
                 w.r.force_full = true;
                 w.window.request_redraw();
             }
-            WindowEvent::ModifiersChanged(m) => w.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => w.on_mods(m.state()),
             WindowEvent::KeyboardInput { event, .. } => w.on_key(event),
+            WindowEvent::Ime(Ime::Commit(text)) if w.search.is_some() => w.search_input(&text),
             WindowEvent::Ime(Ime::Commit(text)) => {
                 w.scroll_bottom();
                 w.send(text.into_bytes());
@@ -1077,6 +1334,7 @@ impl ApplicationHandler<Ev> for App {
             WindowEvent::CursorMoved { position, .. } => w.on_mouse_move(position.x, position.y),
             WindowEvent::CursorLeft { .. } => {
                 w.set_hover(Hit::None);
+                w.clear_link();
                 w.cursor = CursorIcon::Default;
             }
             WindowEvent::MouseInput { state, button, .. } => w.on_mouse_button(button, state),
@@ -1108,7 +1366,25 @@ impl ApplicationHandler<Ev> for App {
 }
 
 fn main() {
-    let cfg = config::load();
+    let mut cfg = config::load();
+    // `rayo.exe <carpeta>`: abrir ahi (menu contextual del Explorador).
+    // `"C:\"` llega como `C:"` (la \ escapa la comilla): se limpia y se vuelve a
+    // `C:\` (`C:` solo es "la carpeta actual de C:", no la raiz).
+    if let Some(dir) = std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            let s = a.to_string_lossy();
+            let s = s.trim_end_matches(|c: char| c == '"' || c.is_whitespace());
+            PathBuf::from(if s.ends_with(':') {
+                format!("{s}\\")
+            } else {
+                s.to_string()
+            })
+        })
+        .find(|p| p.is_dir())
+    {
+        cfg.cwd = Some(dir);
+    }
     let el = EventLoop::<Ev>::with_user_event()
         .build()
         .expect("event loop");
