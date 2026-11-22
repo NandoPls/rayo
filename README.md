@@ -71,7 +71,7 @@ Windows Terminal trae un ConPTY más nuevo; rayo usa el del sistema.
 | Ctrl+= / Ctrl+- / Ctrl+0 | Fuente más grande / más chica / original |
 | Ctrl+Shift+T / click en `+` | Pestaña nueva |
 | **Ctrl+Shift+D** | Duplicar pestaña (misma carpeta que la actual) |
-| Ctrl+Shift+W / click medio en la pestaña | Cerrar pestaña |
+| Ctrl+W / Ctrl+Shift+W / click medio en la pestaña | Cerrar pestaña |
 | Ctrl+Tab / Ctrl+Shift+Tab | Pestaña siguiente / anterior |
 | Ctrl+1…8 / Ctrl+9 | Ir a la pestaña N / a la última |
 | Arrastrar pestaña | Reordenar |

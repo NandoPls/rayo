@@ -887,6 +887,9 @@ impl Win {
                     // Ctrl+C copia si hay seleccion; si no, manda ^C.
                     Some(KeyCode::KeyC) if self.copy() => return,
                     Some(KeyCode::KeyV) => return self.paste(),
+                    // Ctrl+W cierra la pestaña, como en el navegador
+                    // (se pierde el ^W "borrar palabra" de bash/readline).
+                    Some(KeyCode::KeyW) => return self.close_tab(self.active),
                     _ => {}
                 }
             }
