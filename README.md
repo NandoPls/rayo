@@ -12,7 +12,7 @@ Sin cuentas, sin telemetría, sin red. Un solo `.exe`.
 | Binario release | ~0.9 MB |
 | RAM en reposo | ~14 MB privados |
 | RAM con 10k líneas de scrollback llenas | ~41 MB |
-| Ventana visible desde el lanzamiento | ~130–160 ms |
+| Ventana visible desde el lanzamiento | ~60–70 ms (en frío ~220 ms) |
 
 Volcar 100k líneas (~8 MB) con `cmd /c type`:
 
@@ -44,6 +44,12 @@ target\release\rayo.exe
 | Shift + arrastrar | Selecciona aunque la app use el mouse |
 | Shift+PageUp / PageDown | Scroll del historial |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Fuente más grande / más chica / original |
+| Ctrl+Shift+T / click en `+` | Pestaña nueva |
+| Ctrl+Shift+W / click medio en la pestaña | Cerrar pestaña |
+| Ctrl+Tab / Ctrl+Shift+Tab | Pestaña siguiente / anterior |
+| Ctrl+1…8 / Ctrl+9 | Ir a la pestaña N / a la última |
+| Arrastrar pestaña | Reordenar |
+| Doble click en la barra | Maximizar / restaurar |
 | Ctrl+Shift+N | Ventana nueva |
 
 ## Extras para Claude Code
@@ -52,8 +58,12 @@ target\release\rayo.exe
 - **Aviso en la barra de tareas**: si llega un BEL con la ventana sin foco, el ícono parpadea.
   Útil cuando Claude termina o pide permiso. Para eso, en Claude Code poner las
   notificaciones en *terminal bell* (`/config`).
-- **Pegar imágenes**: si el portapapeles no tiene texto (ej. captura de pantalla),
-  Ctrl+V manda `^V` crudo para que Claude lea la imagen. Alt+V también pasa directo.
+- **Pegar imágenes**: Ctrl+V con una imagen en el portapapeles (Lightshot, Recortes,
+  navegador) manda Alt+V, que es la tecla con la que Claude Code en Windows lee la imagen.
+  Archivos copiados en el Explorador se pegan como rutas.
+- **Arrastrar archivos** a la ventana pega su ruta (Claude Code abre imágenes así).
+- **Punto naranja en la pestaña** cuando una sesión en segundo plano hace sonar la
+  campana (Claude terminó o pide permiso).
 - **Cajas y bloques dibujados a mano**: `╭─╮│╰╯`, `▐▛███▜▌`, braille de spinners y
   separadores powerline encajan pixel-perfect, sin huecos entre líneas.
 - Variable `TERM_PROGRAM=rayo` para que scripts detecten la terminal.
@@ -66,6 +76,9 @@ Ver [`rayo.conf.example`](rayo.conf.example).
 ## Cómo funciona
 
 - `alacritty_terminal`: parser VT, grilla, scrollback, selección, ConPTY.
+- Sin marco de Windows: barra propia con pestañas y botones dibujada en el mismo
+  framebuffer. Esquinas redondeadas y borde vía DWM en Windows 11.
+- Cada pestaña es una `Term` + ConPTY con su propio hilo; las de fondo no dibujan.
 - `winit` (ventana e input) + `softbuffer` (framebuffer por CPU, presentado con GDI).
   Sin GPU: arranque instantáneo y sin cola de frames de swapchain.
 - Solo se redibujan las filas que cambiaron (damage tracking) y solo esas se presentan.
@@ -76,7 +89,7 @@ Ver [`rayo.conf.example`](rayo.conf.example).
 
 ## Pendiente
 
-- Pestañas con estado de cada sesión de Claude (trabajando / esperando / libre) vía hooks.
+- Estado detallado de cada sesión de Claude (trabajando / esperando / libre) vía hooks.
 - Rutas `archivo:línea` clicables.
 - ConPTY nuevo (`conpty.dll` + `OpenConsole.exe`) junto al exe.
 - Itálica, búsqueda en el historial.

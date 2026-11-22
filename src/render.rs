@@ -12,6 +12,7 @@ use alacritty_terminal::term::{Term, TermDamage, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use softbuffer::Rect;
 
+use crate::bar::{self, Hit, Layout, TabInfo, Theme};
 use crate::boxdraw;
 use crate::config::Config;
 use crate::font::{Fonts, Glyph};
@@ -24,14 +25,14 @@ pub struct Canvas<'a> {
 }
 
 #[inline]
-fn mix(d: u32, s: u32, a: u32) -> u32 {
+pub fn mix(d: u32, s: u32, a: u32) -> u32 {
     let ia = 255 - a;
     let ch = |sh: u32| ((((s >> sh) & 255) * a + ((d >> sh) & 255) * ia + 127) / 255) << sh;
     ch(16) | ch(8) | ch(0)
 }
 
 impl<'a> Canvas<'a> {
-    fn new(px: &'a mut [u32], w: usize, h: usize) -> Self {
+    pub fn new(px: &'a mut [u32], w: usize, h: usize) -> Self {
         Canvas {
             px,
             stride: w,
@@ -39,7 +40,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn set_clip_rows(&mut self, y0: i32, y1: i32) {
+    pub fn set_clip_rows(&mut self, y0: i32, y1: i32) {
         self.clip.1 = y0;
         self.clip.3 = y1;
     }
@@ -83,7 +84,46 @@ impl<'a> Canvas<'a> {
         };
     }
 
-    fn glyph(&mut self, x: i32, y: i32, g: &Glyph, c: u32) {
+    /// Rectangulo con esquinas redondeadas y antialias.
+    pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: u32) {
+        let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0);
+        let (x0, y0) = (x as f32 + r, y as f32 + r);
+        let (x1, y1) = ((x + w) as f32 - r, (y + h) as f32 - r);
+        for py in y..y + h {
+            let fy = py as f32 + 0.5;
+            let dy = (y0 - fy).max(fy - y1).max(0.0);
+            for px in x..x + w {
+                let fx = px as f32 + 0.5;
+                let dx = (x0 - fx).max(fx - x1).max(0.0);
+                let cov = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+                self.blend(px, py, c, (cov * 255.0) as u8);
+            }
+        }
+    }
+
+    /// Segmento con antialias, grosor `w`.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: u32) {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = dx * dx + dy * dy;
+        let r = w / 2.0;
+        let (bx0, bx1) = (x0.min(x1) - r - 1.0, x0.max(x1) + r + 1.0);
+        let (by0, by1) = (y0.min(y1) - r - 1.0, y0.max(y1) + r + 1.0);
+        for py in by0.floor() as i32..=by1.ceil() as i32 {
+            for px in bx0.floor() as i32..=bx1.ceil() as i32 {
+                let (qx, qy) = (px as f32 + 0.5 - x0, py as f32 + 0.5 - y0);
+                let t = if len2 > 0.0 {
+                    ((qx * dx + qy * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (ex, ey) = (qx - t * dx, qy - t * dy);
+                let cov = (r + 0.5 - (ex * ex + ey * ey).sqrt()).clamp(0.0, 1.0);
+                self.blend(px, py, c, (cov * 255.0) as u8);
+            }
+        }
+    }
+
+    pub fn glyph(&mut self, x: i32, y: i32, g: &Glyph, c: u32) {
         for row in 0..g.h {
             let yy = y + row as i32;
             if yy < self.clip.1 || yy >= self.clip.3 {
@@ -134,7 +174,13 @@ pub fn build_palette(cfg: &Config) -> [u32; 269] {
 
 pub struct Renderer {
     pub fonts: Fonts,
+    /// Fuente de la barra de pestañas (tamaño fijo).
+    pub ui: Fonts,
     pub pad: usize,
+    /// Alto de la barra superior; la grilla empieza debajo.
+    pub top: usize,
+    pub scale: f64,
+    theme: Theme,
     pub width: usize,
     pub height: usize,
     pub cols: usize,
@@ -147,10 +193,14 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(fonts: Fonts, pad: usize, cfg: &Config, w: u32, h: u32) -> Self {
-        let mut r = Renderer {
+    pub fn new(fonts: Fonts, ui: Fonts, cfg: &Config) -> Self {
+        Renderer {
             fonts,
-            pad,
+            ui,
+            pad: 0,
+            top: 0,
+            scale: 1.0,
+            theme: Theme::new(cfg.bg, cfg.fg, cfg.cursor),
             width: 0,
             height: 0,
             cols: 2,
@@ -160,16 +210,15 @@ impl Renderer {
             force_full: true,
             last_sel: None,
             dirty: Vec::new(),
-        };
-        r.resize(w, h);
-        r
+        }
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
         self.width = w as usize;
         self.height = h as usize;
         self.cols = (self.width.saturating_sub(2 * self.pad) / self.fonts.cell_w).max(2);
-        self.rows = (self.height.saturating_sub(2 * self.pad) / self.fonts.cell_h).max(1);
+        self.rows =
+            (self.height.saturating_sub(self.top + 2 * self.pad) / self.fonts.cell_h).max(1);
         self.force_full = true;
     }
 
@@ -247,6 +296,7 @@ impl Renderer {
 
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         let pad = self.pad;
+        let top = self.top;
         let colors = content.colors;
         let default_bg = self.resolve(Color::Named(NamedColor::Background), colors);
         let cursor_color = self.resolve(Color::Named(NamedColor::Cursor), colors);
@@ -256,12 +306,18 @@ impl Renderer {
 
         let mut cv = Canvas::new(buf, self.width, self.height);
         if full {
-            cv.fill(0, 0, self.width as i32, self.height as i32, default_bg);
+            cv.fill(
+                0,
+                top as i32,
+                self.width as i32,
+                self.height as i32 - top as i32,
+                default_bg,
+            );
         } else {
             for (row, _) in self.dirty.iter().enumerate().filter(|(_, d)| **d) {
                 cv.fill(
                     0,
-                    (pad + row * ch) as i32,
+                    (top + pad + row * ch) as i32,
                     self.width as i32,
                     ch as i32,
                     default_bg,
@@ -300,7 +356,7 @@ impl Renderer {
 
             let (x, y, w) = (
                 (pad + col * cw) as i32,
-                (pad + row * ch) as i32,
+                (top + pad + row * ch) as i32,
                 (cw * span) as i32,
             );
             cv.set_clip_rows(y, y + ch as i32);
@@ -357,12 +413,15 @@ impl Renderer {
 
         let w = NonZeroU32::new(self.width as u32).unwrap();
         if full {
-            return vec![Rect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: NonZeroU32::new(self.height as u32).unwrap(),
-            }];
+            return NonZeroU32::new(self.height.saturating_sub(top) as u32)
+                .map(|height| Rect {
+                    x: 0,
+                    y: top as u32,
+                    width: w,
+                    height,
+                })
+                .into_iter()
+                .collect();
         }
         // Fusiona filas contiguas en un rect cada una.
         let mut rects = Vec::new();
@@ -378,11 +437,57 @@ impl Renderer {
             }
             rects.push(Rect {
                 x: 0,
-                y: (pad + start * ch) as u32,
+                y: (top + pad + start * ch) as u32,
                 width: w,
                 height: NonZeroU32::new(((r - start) * ch) as u32).unwrap(),
             });
         }
+        let hmax = self.height as u32;
+        rects.retain_mut(|r| {
+            let end = (r.y + r.height.get()).min(hmax);
+            match NonZeroU32::new(end.saturating_sub(r.y)) {
+                Some(h) => {
+                    r.height = h;
+                    true
+                }
+                None => false,
+            }
+        });
         rects
+    }
+
+    /// Dibuja la barra de pestañas completa. Devuelve su rectangulo.
+    pub fn draw_bar(
+        &mut self,
+        buf: &mut [u32],
+        tabs: &[TabInfo],
+        active: usize,
+        hover: Hit,
+        maximized: bool,
+    ) -> Option<Rect> {
+        let h = self.top.min(self.height);
+        let (w, hh) = (
+            NonZeroU32::new(self.width as u32)?,
+            NonZeroU32::new(h as u32)?,
+        );
+        let layout = Layout::new(self.width, self.top, self.scale, tabs.len());
+        let mut cv = Canvas::new(buf, self.width, self.height);
+        cv.set_clip_rows(0, h as i32);
+        bar::draw(
+            &mut cv,
+            &layout,
+            &mut self.ui,
+            &self.theme,
+            tabs,
+            active,
+            hover,
+            maximized,
+        );
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: hh,
+        })
     }
 }

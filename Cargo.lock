@@ -1048,6 +1048,7 @@ dependencies = [
  "clipboard-win",
  "memmap2",
  "softbuffer",
+ "unicode-width",
  "winit",
 ]
 

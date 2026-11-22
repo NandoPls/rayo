@@ -1,0 +1,275 @@
+//! Barra superior propia: pestañas + botones de ventana, en lugar del marco de Windows.
+//! Layout unico compartido por el dibujo y el hit-test.
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::font::Fonts;
+use crate::render::{Canvas, mix};
+
+/// Tamaño fijo del texto de la barra (no cambia con Ctrl+=).
+pub const UI_PT: f32 = 10.0;
+const CLOSE_RED: u32 = 0xc42b1c;
+
+pub fn height(scale: f64) -> usize {
+    (34.0 * scale).round() as usize
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    None,
+    /// Zona libre: arrastra la ventana.
+    Drag,
+    Tab(usize),
+    TabClose(usize),
+    New,
+    Min,
+    Max,
+    Close,
+}
+
+pub struct Theme {
+    pub bg: u32,
+    pub fg: u32,
+    pub dim: u32,
+    pub hover: u32,
+    pub active: u32,
+    pub strong: u32,
+    pub accent: u32,
+}
+
+impl Theme {
+    pub fn new(bg: u32, fg: u32, accent: u32) -> Theme {
+        let m = |a| mix(bg, fg, a);
+        Theme {
+            bg,
+            fg,
+            dim: m(130),
+            hover: m(14),
+            active: m(26),
+            strong: m(48),
+            accent,
+        }
+    }
+}
+
+pub struct TabInfo<'a> {
+    pub title: &'a str,
+    /// Sono la campana estando en segundo plano.
+    pub alert: bool,
+}
+
+pub struct Layout {
+    s: f64,
+    h: i32,
+    tabs: Vec<(i32, i32)>,
+    new: (i32, i32),
+    /// x del primer boton de ventana; cada uno mide `bw`.
+    btn: i32,
+    bw: i32,
+}
+
+impl Layout {
+    pub fn new(width: usize, h: usize, s: f64, n: usize) -> Layout {
+        let px = |v: f64| (v * s).round() as i32;
+        let bw = px(46.0);
+        let btn = width as i32 - 3 * bw;
+        let left = px(8.0);
+        let new_w = px(30.0);
+        // Siempre queda un hueco libre para arrastrar la ventana.
+        let avail = (btn - left - new_w - px(64.0)).max(0);
+        let tw = if n == 0 {
+            0
+        } else {
+            (avail / n as i32).min(px(220.0))
+        };
+        Layout {
+            s,
+            h: h as i32,
+            tabs: (0..n as i32).map(|i| (left + i * tw, tw)).collect(),
+            new: (left + n as i32 * tw + px(2.0), new_w),
+            btn,
+            bw,
+        }
+    }
+
+    fn px(&self, v: f64) -> i32 {
+        (v * self.s).round() as i32
+    }
+
+    /// Pastilla visible de una pestaña: (x, y, w, h).
+    fn pill(&self, (x, w): (i32, i32)) -> (i32, i32, i32, i32) {
+        let (gx, gy) = (self.px(2.0), self.px(5.0));
+        (x + gx, gy, w - 2 * gx, self.h - 2 * gy)
+    }
+
+    fn close_box(&self, tab: (i32, i32)) -> Option<(i32, i32, i32)> {
+        let (x, y, w, h) = self.pill(tab);
+        let size = self.px(18.0);
+        (w >= self.px(72.0)).then(|| (x + w - size - self.px(5.0), y + (h - size) / 2, size))
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Hit {
+        let (x, y) = (x as i32, y as i32);
+        if y < 0 || y >= self.h {
+            return Hit::None;
+        }
+        if x >= self.btn {
+            return match (x - self.btn) / self.bw.max(1) {
+                0 => Hit::Min,
+                1 => Hit::Max,
+                _ => Hit::Close,
+            };
+        }
+        for (i, &t) in self.tabs.iter().enumerate() {
+            if x >= t.0 && x < t.0 + t.1 {
+                if let Some((cx, cy, cs)) = self.close_box(t)
+                    && x >= cx
+                    && x < cx + cs
+                    && y >= cy
+                    && y < cy + cs
+                {
+                    return Hit::TabClose(i);
+                }
+                return Hit::Tab(i);
+            }
+        }
+        let (nx, nw) = self.new;
+        if x >= nx && x < nx + nw {
+            return Hit::New;
+        }
+        Hit::Drag
+    }
+
+    pub fn width(&self) -> i32 {
+        self.btn + 3 * self.bw
+    }
+}
+
+/// Texto en una linea, recortado con "…" si no cabe en `max_w`.
+fn text(cv: &mut Canvas, ui: &mut Fonts, s: &str, x: i32, y: i32, max_w: i32, c: u32) {
+    let cw = ui.cell_w as i32;
+    let width = |ch: char| ch.width().unwrap_or(0) as i32 * cw;
+    let total: i32 = s.chars().map(width).sum();
+    let limit = if total > max_w { max_w - cw } else { max_w };
+    let mut cx = x;
+    for ch in s.chars() {
+        let w = width(ch);
+        if w == 0 {
+            continue;
+        }
+        if cx + w - x > limit {
+            if let Some(g) = ui.glyph('…', false, false) {
+                cv.glyph(cx + g.left, y + g.top, g, c);
+            }
+            return;
+        }
+        if let Some(g) = ui.glyph(ch, false, w > cw) {
+            cv.glyph(cx + g.left, y + g.top, g, c);
+        }
+        cx += w;
+    }
+}
+
+fn cross(cv: &mut Canvas, cx: i32, cy: i32, a: i32, t: f32, c: u32) {
+    let (x, y, a) = (cx as f32, cy as f32, a as f32);
+    cv.line(x - a, y - a, x + a, y + a, t, c);
+    cv.line(x - a, y + a, x + a, y - a, t, c);
+}
+
+fn outline(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, t: i32, c: u32) {
+    cv.fill(x, y, w, t, c);
+    cv.fill(x, y + h - t, w, t, c);
+    cv.fill(x, y, t, h, c);
+    cv.fill(x + w - t, y, t, h, c);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    cv: &mut Canvas,
+    l: &Layout,
+    ui: &mut Fonts,
+    th: &Theme,
+    tabs: &[TabInfo],
+    active: usize,
+    hover: Hit,
+    maximized: bool,
+) {
+    cv.fill(0, 0, l.width(), l.h, th.bg);
+    let r = l.px(6.0) as f32;
+    let t = (l.s as f32).max(1.0);
+    let ti = t.round() as i32;
+
+    for (i, (&tab, info)) in l.tabs.iter().zip(tabs).enumerate() {
+        let is_active = i == active;
+        let hovered = matches!(hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
+        let (x, y, w, h) = l.pill(tab);
+        if w <= 0 {
+            continue;
+        }
+        if is_active {
+            cv.round_rect(x, y, w, h, r, th.active);
+        } else if hovered {
+            cv.round_rect(x, y, w, h, r, th.hover);
+        }
+        let mut tx = x + l.px(10.0);
+        let mut tw = w - l.px(20.0);
+        if info.alert {
+            let d = l.px(7.0);
+            cv.round_rect(tx, y + (h - d) / 2, d, d, d as f32 / 2.0, th.accent);
+            tx += d + l.px(6.0);
+            tw -= d + l.px(6.0);
+        }
+        if let Some((cx, cy, cs)) = l.close_box(tab).filter(|_| is_active || hovered) {
+            if hover == Hit::TabClose(i) {
+                cv.round_rect(cx, cy, cs, cs, r * 0.7, th.strong);
+            }
+            let ic = if is_active { th.fg } else { th.dim };
+            cross(cv, cx + cs / 2, cy + cs / 2, l.px(4.0), t, ic);
+            tw = cx - tx - l.px(4.0);
+        }
+        let ty = y + (h - ui.cell_h as i32) / 2;
+        let tc = if is_active { th.fg } else { th.dim };
+        text(cv, ui, info.title, tx, ty, tw, tc);
+    }
+
+    // Boton "+".
+    let (nx, ny, nw, nh) = l.pill(l.new);
+    if hover == Hit::New {
+        cv.round_rect(nx, ny, nw, nh, r, th.hover);
+    }
+    let (cx, cy, a) = (nx + nw / 2, ny + nh / 2, l.px(5.0));
+    let pc = if hover == Hit::New { th.fg } else { th.dim };
+    cv.fill(cx - a, cy - ti / 2, 2 * a + 1, ti, pc);
+    cv.fill(cx - ti / 2, cy - a, ti, 2 * a + 1, pc);
+
+    // Minimizar / maximizar / cerrar (estilo Windows 11, lineas finas).
+    for (k, hit) in [Hit::Min, Hit::Max, Hit::Close].into_iter().enumerate() {
+        let bx = l.btn + k as i32 * l.bw;
+        let hov = hover == hit;
+        if hov {
+            let c = if hit == Hit::Close {
+                CLOSE_RED
+            } else {
+                th.hover
+            };
+            cv.fill(bx, 0, l.bw, l.h, c);
+        }
+        let c = match (hov, hit) {
+            (true, Hit::Close) => 0xffffff,
+            (true, _) => th.fg,
+            _ => th.dim,
+        };
+        let (cx, cy, a) = (bx + l.bw / 2, l.h / 2, l.px(5.0));
+        match hit {
+            Hit::Min => cv.fill(cx - a, cy, 2 * a, ti, c),
+            Hit::Max if maximized => {
+                let o = l.px(2.0);
+                outline(cv, cx - a, cy - a + o, 2 * a - o, 2 * a - o, ti, c);
+                cv.fill(cx - a + o, cy - a, 2 * a - o, ti, c);
+                cv.fill(cx + a - ti, cy - a, ti, 2 * a - o, c);
+            }
+            Hit::Max => outline(cv, cx - a, cy - a, 2 * a, 2 * a, ti, c),
+            _ => cross(cv, cx, cy, a, t, c),
+        }
+    }
+}

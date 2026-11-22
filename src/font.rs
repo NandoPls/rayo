@@ -165,6 +165,30 @@ impl Fonts {
         f
     }
 
+    /// Misma fuente a otro tamaño (para la barra de pestañas), sin re-leer archivos.
+    pub fn derive(&self, px: f32) -> Fonts {
+        let mut f = Fonts {
+            regular: self.regular.clone(),
+            bold: self.bold.clone(),
+            fallbacks: self
+                .fallbacks
+                .iter()
+                .map(|fb| Fallback {
+                    path: fb.path.clone(),
+                    font: fb.font.clone(),
+                })
+                .collect(),
+            px: 0.0,
+            cell_w: 1,
+            cell_h: 1,
+            baseline: 0,
+            cache: HashMap::new(),
+            lut: self.lut,
+        };
+        f.set_size(px);
+        f
+    }
+
     pub fn set_size(&mut self, px: f32) {
         self.px = px.max(4.0);
         let k = self.px / self.regular.units_per_em().unwrap_or(1000.0);
