@@ -22,6 +22,8 @@ pub enum Hit {
     Tab(usize),
     TabClose(usize),
     New,
+    /// Dictado de Windows (Win+H).
+    Mic,
     Min,
     Max,
     Close,
@@ -70,6 +72,8 @@ pub struct Layout {
     h: i32,
     tabs: Vec<(i32, i32)>,
     new: (i32, i32),
+    /// Boton de microfono, justo a la izquierda de los de ventana.
+    mic: (i32, i32),
     /// x del primer boton de ventana; cada uno mide `bw`.
     btn: i32,
     bw: i32,
@@ -81,10 +85,12 @@ impl Layout {
         let px = |v: f64| (v * s).round() as i32;
         let bw = px(46.0);
         let btn = width as i32 - 3 * bw;
+        let mic_w = px(36.0);
+        let mic = (btn - mic_w - px(4.0), mic_w);
         let left = px(8.0);
         let new_w = px(30.0);
         // Siempre queda un hueco libre para arrastrar la ventana.
-        let avail = (btn - left - new_w - px(64.0)).max(0);
+        let avail = (mic.0 - left - new_w - px(64.0)).max(0);
         let tw = if n == 0 {
             0
         } else {
@@ -95,6 +101,7 @@ impl Layout {
             h: h as i32,
             tabs: (0..n as i32).map(|i| (left + i * tw, tw)).collect(),
             new: (left + n as i32 * tw + px(2.0), new_w),
+            mic,
             btn,
             bw,
             search,
@@ -103,9 +110,10 @@ impl Layout {
 
     /// Caja de busqueda: (x, y, w, h).
     fn search_box(&self) -> (i32, i32, i32, i32) {
-        let w = self.px(300.0).min(self.btn - self.px(16.0)).max(0);
+        let right = self.mic.0;
+        let w = self.px(300.0).min(right - self.px(16.0)).max(0);
         let (_, y, _, h) = self.pill((0, 0));
-        (self.btn - self.px(8.0) - w, y, w, h)
+        (right - self.px(8.0) - w, y, w, h)
     }
 
     fn px(&self, v: f64) -> i32 {
@@ -141,6 +149,9 @@ impl Layout {
                 1 => Hit::Max,
                 _ => Hit::Close,
             };
+        }
+        if x >= self.mic.0 && x < self.mic.0 + self.mic.1 {
+            return Hit::Mic;
         }
         for (i, &t) in self.tabs.iter().enumerate() {
             if x >= t.0 && x < t.0 + t.1 {
@@ -265,6 +276,38 @@ pub fn draw(
     cv.fill(cx - a, cy - ti / 2, 2 * a + 1, ti, pc);
     cv.fill(cx - ti / 2, cy - a, ti, 2 * a + 1, pc);
 
+    // Microfono: capsula + soporte en U + pie.
+    let (mx, my, mw, mh) = l.pill(l.mic);
+    let mhov = hover == Hit::Mic;
+    if mhov {
+        cv.round_rect(mx, my, mw, mh, r, th.hover);
+    }
+    let mc = if mhov { th.fg } else { th.dim };
+    let (cx, cy) = (mx + mw / 2, my + mh / 2 - l.px(2.0));
+    let (bw, bh) = (l.px(6.0), l.px(9.0));
+    cv.round_rect(
+        cx - bw / 2,
+        cy - bh + l.px(2.0),
+        bw,
+        bh,
+        bw as f32 / 2.0,
+        mc,
+    );
+    let ra = l.px(5.0) as f32;
+    let (fx, fy) = (cx as f32, cy as f32);
+    let pts: Vec<(f32, f32)> = (0..=6)
+        .map(|k| {
+            let a = std::f32::consts::PI * k as f32 / 6.0;
+            (fx + ra * a.cos(), fy + ra * a.sin())
+        })
+        .collect();
+    for w in pts.windows(2) {
+        cv.line(w[0].0, w[0].1, w[1].0, w[1].1, t, mc);
+    }
+    let stem = cy + ra as i32;
+    cv.fill(cx - ti / 2, stem, ti, l.px(3.0), mc);
+    cv.fill(cx - l.px(3.0), stem + l.px(3.0), l.px(6.0) + 1, ti, mc);
+
     // Minimizar / maximizar / cerrar (estilo Windows 11, lineas finas).
     for (k, hit) in [Hit::Min, Hit::Max, Hit::Close].into_iter().enumerate() {
         let bx = l.btn + k as i32 * l.bw;
@@ -315,7 +358,12 @@ pub fn draw(
         let n = sv.query.chars().count();
         let shown: String = sv.query.chars().skip(n.saturating_sub(fit)).collect();
         text(cv, ui, &shown, qx, ty, max_q, qc);
-        let caret_x = qx + shown.chars().map(|c| c.width().unwrap_or(0) as i32).sum::<i32>() * cw;
+        let caret_x = qx
+            + shown
+                .chars()
+                .map(|c| c.width().unwrap_or(0) as i32)
+                .sum::<i32>()
+                * cw;
         cv.fill(caret_x, ty, ti.max(1), ui.cell_h as i32, th.accent);
     }
 }

@@ -8,6 +8,7 @@ mod input;
 mod link;
 mod render;
 mod search;
+mod session;
 mod win32;
 
 use std::borrow::Cow;
@@ -93,7 +94,8 @@ fn font_px(pt: f32, scale: f64) -> f32 {
 
 fn new_window() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
+        // `--new`: ventana limpia, sin reabrir la sesion guardada.
+        let _ = std::process::Command::new(exe).arg("--new").spawn();
     }
 }
 
@@ -105,6 +107,45 @@ fn shell_name(shell: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(TITLE)
         .to_string()
+}
+
+/// `cd` en PowerShell no cambia la carpeta real del proceso, que es lo que rayo
+/// lee para guardar la sesion y abrir pestañas nuevas. Se envuelve el prompt
+/// (despues del perfil, asi respeta prompts propios) para sincronizarla.
+/// Solo si la linea del shell no trae ya su propio -Command/-File.
+fn shell_cmdline(shell: &str) -> String {
+    let name = shell_name(shell).to_ascii_lowercase();
+    let lower = shell.to_ascii_lowercase();
+    let own_cmd = ["-c ", "-command", "-file", "-f ", "-encodedcommand", "-e "]
+        .iter()
+        .any(|f| lower.contains(f));
+    if !(name == "pwsh" || name == "powershell") || own_cmd {
+        return shell.to_string();
+    }
+    const HOOK: &str = "$global:__rayoPrompt = $function:prompt; \
+        function global:prompt { \
+        if ($PWD.Provider.Name -eq 'FileSystem') { [Environment]::CurrentDirectory = $PWD.ProviderPath }; \
+        & $global:__rayoPrompt }";
+    let utf16: Vec<u8> = HOOK.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!("{shell} -NoExit -EncodedCommand {}", base64(&utf16))
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }
 
 /// PowerShell/cmd ponen la ruta completa del .exe como titulo: mostrar solo el nombre.
@@ -239,7 +280,7 @@ impl Win {
         let term = Arc::new(FairMutex::new(Term::new(tcfg, &dims, proxy.clone())));
         term.lock().is_focused = self.focused;
         let opts = tty::Options {
-            shell: Some(tty::Shell::new(self.shell.clone(), Vec::new())),
+            shell: Some(tty::Shell::new(shell_cmdline(&self.shell), Vec::new())),
             working_directory: cwd,
             drain_on_exit: false,
             env: HashMap::from([("TERM_PROGRAM".to_string(), "rayo".to_string())]),
@@ -269,7 +310,11 @@ impl Win {
 
     /// Pestaña nueva en la carpeta actual del shell de la pestaña activa.
     fn duplicate_tab(&mut self) {
-        let cwd = self.tab().pid.and_then(win32::process_cwd).or(self.cwd.clone());
+        let cwd = self
+            .tab()
+            .pid
+            .and_then(win32::process_cwd)
+            .or(self.cwd.clone());
         self.open_tab(cwd);
     }
 
@@ -322,6 +367,7 @@ impl Win {
         }
         self.tabs.remove(i);
         if self.tabs.is_empty() {
+            session::clear();
             self.exit = true;
             return;
         }
@@ -333,6 +379,19 @@ impl Win {
         // Forzar `select` aunque el indice coincida: el contenido cambio.
         self.active = usize::MAX;
         self.select(next);
+    }
+
+    /// Cerrar la ventana guardando la carpeta actual de cada pestaña.
+    fn quit(&mut self) {
+        let dirs: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.pid.and_then(win32::process_cwd).or(self.cwd.clone()))
+            .collect();
+        if !dirs.is_empty() {
+            session::save(&dirs, self.active.min(dirs.len() - 1));
+        }
+        self.exit = true;
     }
 
     fn cycle(&mut self, d: isize) {
@@ -746,7 +805,11 @@ impl Win {
             _ if ctrl || alt => return false,
             Key::Named(NamedKey::PageUp | NamedKey::PageDown) if shift => return false,
             _ => {
-                if let Some(t) = ev.text.as_ref().filter(|t| !t.chars().any(char::is_control)) {
+                if let Some(t) = ev
+                    .text
+                    .as_ref()
+                    .filter(|t| !t.chars().any(char::is_control))
+                {
                     s.query.push_str(t);
                     self.search_update();
                 }
@@ -944,7 +1007,10 @@ impl Win {
                     let _ = self.window.drag_window();
                 }
             }
-            (MouseButton::Left, Hit::TabClose(_) | Hit::New | Hit::Min | Hit::Max | Hit::Close) => {
+            (
+                MouseButton::Left,
+                Hit::TabClose(_) | Hit::New | Hit::Mic | Hit::Min | Hit::Max | Hit::Close,
+            ) => {
                 self.bar_press = hit;
                 self.bar_dirty = true;
                 self.window.request_redraw();
@@ -965,9 +1031,10 @@ impl Win {
         match press {
             Hit::TabClose(i) => self.close_tab(i),
             Hit::New => self.new_tab(),
+            Hit::Mic => win32::dictate(),
             Hit::Min => self.window.set_minimized(true),
             Hit::Max => self.window.set_maximized(!self.maximized),
-            Hit::Close => self.exit = true,
+            Hit::Close => self.quit(),
             _ => {}
         }
     }
@@ -1161,6 +1228,8 @@ struct App {
     cfg: Config,
     proxy: EventLoopProxy<Ev>,
     win: Option<Win>,
+    /// Pestañas a reabrir (sesion anterior).
+    restore: Option<session::Session>,
 }
 
 impl App {
@@ -1253,7 +1322,15 @@ impl App {
         w.set_scale(scale);
         w.r.resize(iw, ih);
         w.grid = (w.r.cols, w.r.rows);
-        w.spawn_tab(cfg.cwd.clone())?;
+        match &self.restore {
+            Some(s) => {
+                for d in &s.dirs {
+                    w.spawn_tab(Some(d.clone()))?;
+                }
+                w.select(s.active);
+            }
+            None => w.spawn_tab(cfg.cwd.clone())?,
+        }
         // Primer frame antes de mostrar: sin destello blanco.
         w.redraw();
         w.window.set_visible(true);
@@ -1293,7 +1370,7 @@ impl ApplicationHandler<Ev> for App {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => w.exit = true,
+            WindowEvent::CloseRequested => w.quit(),
             WindowEvent::RedrawRequested => w.schedule(),
             WindowEvent::Resized(size) => {
                 w.maximized = w.window.is_maximized();
@@ -1367,6 +1444,8 @@ impl ApplicationHandler<Ev> for App {
 
 fn main() {
     let mut cfg = config::load();
+    let fresh = std::env::args_os().skip(1).any(|a| a == "--new");
+    let mut asked_dir = false;
     // `rayo.exe <carpeta>`: abrir ahi (menu contextual del Explorador).
     // `"C:\"` llega como `C:"` (la \ escapa la comilla): se limpia y se vuelve a
     // `C:\` (`C:` solo es "la carpeta actual de C:", no la raiz).
@@ -1384,7 +1463,10 @@ fn main() {
         .find(|p| p.is_dir())
     {
         cfg.cwd = Some(dir);
+        asked_dir = true;
     }
+    // Sin carpeta pedida ni `--new`: reabrir las pestañas de la ultima vez.
+    let restore = (!fresh && !asked_dir).then(session::load).flatten();
     let el = EventLoop::<Ev>::with_user_event()
         .build()
         .expect("event loop");
@@ -1393,6 +1475,29 @@ fn main() {
         cfg,
         proxy,
         win: None,
+        restore,
     };
     let _ = el.run_app(&mut app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_rfc4648() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn hook_solo_en_powershell() {
+        assert!(shell_cmdline("pwsh.exe -NoLogo").contains("-EncodedCommand"));
+        assert!(shell_cmdline("powershell.exe").contains("-EncodedCommand"));
+        assert_eq!(shell_cmdline("cmd.exe"), "cmd.exe");
+        assert_eq!(shell_cmdline("pwsh -Command x"), "pwsh -Command x");
+    }
 }

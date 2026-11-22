@@ -220,16 +220,18 @@ impl Fonts {
         self.glyph_styled(c, bold, false, wide)
     }
 
-    pub fn glyph_styled(&mut self, c: char, bold: bool, italic: bool, wide: bool) -> Option<&Glyph> {
+    pub fn glyph_styled(
+        &mut self,
+        c: char,
+        bold: bool,
+        italic: bool,
+        wide: bool,
+    ) -> Option<&Glyph> {
         let key = (c, bold as u8 | (wide as u8) << 1 | (italic as u8) << 2);
         if !self.cache.contains_key(&key) {
-            let g = self.rasterize(c, bold, wide).map(|g| {
-                if italic {
-                    oblique(g, self.baseline)
-                } else {
-                    g
-                }
-            });
+            let g = self
+                .rasterize(c, bold, wide)
+                .map(|g| if italic { oblique(g, self.baseline) } else { g });
             self.cache.insert(key, g);
         }
         self.cache.get(&key).and_then(Option::as_ref)

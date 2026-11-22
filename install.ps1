@@ -61,13 +61,15 @@ if (-not $NoBuild) {
 if (-not (Test-Path $src)) { throw "No existe $src (compilar primero)" }
 
 New-Item -ItemType Directory -Force $dir | Out-Null
-if (Test-Path "$exe.old") { Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue }
+# Copias viejas que ya no esten en uso.
+Get-ChildItem $dir -Filter 'rayo*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
 if (Test-Path $exe) {
   # Si rayo esta abierto el exe esta bloqueado, pero Windows deja renombrarlo.
-  Rename-Item $exe 'rayo.exe.old' -Force
+  # Nombre unico: una copia .old anterior puede seguir abierta en otra ventana.
+  Rename-Item $exe "rayo.$([DateTime]::Now.Ticks).old" -Force
 }
 Copy-Item $src $exe
-if (Test-Path "$exe.old") { Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue }
+Get-ChildItem $dir -Filter 'rayo*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
 
 $ws = New-Object -ComObject WScript.Shell
 $s = $ws.CreateShortcut($lnk)

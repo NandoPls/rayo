@@ -48,7 +48,12 @@ fn hits(row: &[(usize, char)], needle: &[char]) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     (0..=row.len() - m)
-        .filter(|&i| row[i..i + m].iter().map(|&(_, c)| c).eq(needle.iter().copied()))
+        .filter(|&i| {
+            row[i..i + m]
+                .iter()
+                .map(|&(_, c)| c)
+                .eq(needle.iter().copied())
+        })
         .map(|i| (row[i].0, row[i + m - 1].0))
         .collect()
 }
@@ -113,7 +118,10 @@ mod tests {
     fn busca_en_historial() {
         let mut term = Term::new(Config::default(), &TermSize::new(20, 3), VoidListener);
         let mut p: Processor = Processor::new();
-        p.advance(&mut term, b"uno rayo\r\ndos\r\nRAYO tres\r\ncuatro\r\ncinco rayo rayo\r\nseis");
+        p.advance(
+            &mut term,
+            b"uno rayo\r\ndos\r\nRAYO tres\r\ncuatro\r\ncinco rayo rayo\r\nseis",
+        );
         let q = Query::new("rayo").unwrap();
         // Desde el final: la ultima de "cinco rayo rayo".
         let a = find(&term, &q, None, true).unwrap();

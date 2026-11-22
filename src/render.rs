@@ -40,9 +40,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Recorta a las filas [y0, y1) sin salirse nunca del buffer: durante un
+    /// resize la grilla puede tener mas filas de las que entran en el buffer.
     pub fn set_clip_rows(&mut self, y0: i32, y1: i32) {
-        self.clip.1 = y0;
-        self.clip.3 = y1;
+        let h = (self.px.len() / self.stride.max(1)) as i32;
+        self.clip.1 = y0.max(0);
+        self.clip.3 = y1.min(h);
     }
 
     fn full_clip(&mut self) {
@@ -495,7 +498,13 @@ impl Renderer {
             NonZeroU32::new(self.width as u32)?,
             NonZeroU32::new(h as u32)?,
         );
-        let layout = Layout::new(self.width, self.top, self.scale, tabs.len(), search.is_some());
+        let layout = Layout::new(
+            self.width,
+            self.top,
+            self.scale,
+            tabs.len(),
+            search.is_some(),
+        );
         let mut cv = Canvas::new(buf, self.width, self.height);
         cv.set_clip_rows(0, h as i32);
         bar::draw(
@@ -524,6 +533,27 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::test::TermSize;
     use alacritty_terminal::vte::ansi::Processor;
+
+    /// Regresion: al achicar la ventana la grilla aun tiene filas que caen
+    /// bajo el buffer; dibujar ahi crasheaba (index out of bounds en blend).
+    #[test]
+    fn clip_no_sale_del_buffer() {
+        let (w, h) = (10, 8);
+        let mut px = vec![0u32; w * h];
+        let mut cv = Canvas::new(&mut px, w, h);
+        let g = crate::font::Glyph {
+            left: 0,
+            top: 0,
+            w: 4,
+            h: 6,
+            data: vec![200; 24],
+        };
+        cv.set_clip_rows(6, 12);
+        cv.glyph(2, 6, &g, 0xffffff);
+        cv.fill(0, 6, 10, 6, 0xffffff);
+        cv.set_clip_rows(-4, 2);
+        cv.glyph(2, -4, &g, 0xffffff);
+    }
 
     /// Vuelca un frame a un .ppm para revisarlo a ojo:
     /// `RAYO_DUMP=frame.ppm cargo test -- --ignored volcar_frame`
@@ -556,10 +586,19 @@ mod tests {
         let mut buf = vec![0u32; w * h];
         r.draw(&mut buf, &mut term, true, true);
         let tabs = [
-            TabInfo { title: "pwsh", alert: false },
-            TabInfo { title: "✳ Claude Code", alert: true },
+            TabInfo {
+                title: "pwsh",
+                alert: false,
+            },
+            TabInfo {
+                title: "✳ Claude Code",
+                alert: true,
+            },
         ];
-        let sv = SearchView { query: "rayo", failed: false };
+        let sv = SearchView {
+            query: "rayo",
+            failed: false,
+        };
         r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, Some(&sv));
         let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
         for px in buf {

@@ -173,7 +173,10 @@ fn file(tok: &[char], bases: &mut Bases) -> Option<(usize, usize, Target)> {
         parts.reverse();
         let nums: Vec<Option<u32>> = parts.iter().skip(1).map(|p| num(p)).collect();
         let keep = |k: usize| -> usize {
-            let tail: usize = parts[parts.len() - k..].iter().map(|p| p.chars().count() + 1).sum();
+            let tail: usize = parts[parts.len() - k..]
+                .iter()
+                .map(|p| p.chars().count() + 1)
+                .sum();
             e - tail
         };
         match nums.as_slice() {
@@ -235,8 +238,8 @@ fn resolve(raw: &str, bases: &mut Bases) -> Option<PathBuf> {
 }
 
 const SHELL_EXT: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "pdf", "mp4", "mov", "webm",
-    "mp3", "wav", "html", "htm", "docx", "xlsx", "pptx", "zip",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "pdf", "mp4", "mov", "webm", "mp3",
+    "wav", "html", "htm", "docx", "xlsx", "pptx", "zip",
 ];
 
 /// VS Code si esta instalado (`code.cmd` en PATH).
@@ -338,16 +341,25 @@ mod tests {
     fn plantilla_editor() {
         assert_eq!(
             split_args(r#""C:\Program Files\Notepad++\notepad++.exe" -n{line} "{file}""#),
-            ["C:\\Program Files\\Notepad++\\notepad++.exe", "-n{line}", "{file}"]
+            [
+                "C:\\Program Files\\Notepad++\\notepad++.exe",
+                "-n{line}",
+                "{file}"
+            ]
         );
     }
 
     #[test]
     fn urls() {
         let b = [];
-        assert_eq!(at("ver https://a.com/x).", "https", &b).unwrap().0, "https://a.com/x");
         assert_eq!(
-            at("(https://es.wikipedia.org/wiki/Rayo_(fen))", "https", &b).unwrap().0,
+            at("ver https://a.com/x).", "https", &b).unwrap().0,
+            "https://a.com/x"
+        );
+        assert_eq!(
+            at("(https://es.wikipedia.org/wiki/Rayo_(fen))", "https", &b)
+                .unwrap()
+                .0,
             "https://es.wikipedia.org/wiki/Rayo_(fen)"
         );
         assert!(at("nada aqui", "aqui", &b).is_none());
@@ -374,7 +386,10 @@ mod tests {
             Some(("Cargo.toml:12-20".into(), Some(12), None))
         );
         let abs = format!("{}\\README.md:3", root.display());
-        assert_eq!(at(&format!("x {abs} y"), "README", &[]).map(|r| r.1), Some(Some(3)));
+        assert_eq!(
+            at(&format!("x {abs} y"), "README", &[]).map(|r| r.1),
+            Some(Some(3))
+        );
         // No existe: no es link.
         assert!(at("src/nope.rs:1", "src", &b).is_none());
         assert!(at("version 1.5 ok", "1.5", &b).is_none());

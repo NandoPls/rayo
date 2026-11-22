@@ -40,6 +40,57 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SendInput(n: u32, inputs: *const Input, size: i32) -> u32;
+}
+
+/// INPUT de teclado (x64: 40 bytes; la union la define MOUSEINPUT).
+#[repr(C)]
+struct Input {
+    kind: u32,
+    ki: KeybdInput,
+    _pad: [u8; 8],
+}
+
+#[repr(C)]
+struct KeybdInput {
+    vk: u16,
+    scan: u16,
+    flags: u32,
+    time: u32,
+    extra: usize,
+}
+
+const _: () = assert!(size_of::<Input>() == 40);
+
+/// Abre el dictado de Windows (Win+H) sobre la ventana activa: el texto
+/// dictado llega como IME, igual que si se tecleara.
+pub fn dictate() {
+    const VK_LWIN: u16 = 0x5B;
+    const VK_H: u16 = 0x48;
+    const EXT: u32 = 1;
+    const UP: u32 = 2;
+    let key = |vk, flags| Input {
+        kind: 1,
+        ki: KeybdInput {
+            vk,
+            scan: 0,
+            flags,
+            time: 0,
+            extra: 0,
+        },
+        _pad: [0; 8],
+    };
+    let seq = [
+        key(VK_LWIN, EXT),
+        key(VK_H, 0),
+        key(VK_H, UP),
+        key(VK_LWIN, EXT | UP),
+    ];
+    unsafe { SendInput(seq.len() as u32, seq.as_ptr(), size_of::<Input>() as i32) };
+}
+
 #[link(name = "shell32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn ShellExecuteW(
@@ -86,7 +137,14 @@ fn wide(s: &OsStr) -> Vec<u16> {
 pub fn shell_open(target: &OsStr) {
     let (op, file) = (wide(OsStr::new("open")), wide(target));
     unsafe {
-        ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
     }
 }
 
