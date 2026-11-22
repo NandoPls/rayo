@@ -102,8 +102,9 @@ Windows Terminal trae un ConPTY más nuevo; rayo usa el del sistema.
 - **Estado de Claude en la pestaña** (con los hooks de abajo): anillo = trabajando,
   punto amarillo = pide permiso, punto verde = terminó y no lo viste. Los hooks
   corren `rayo.exe --hook <estado>`, que avisa a la ventana por un named pipe local
-  (rechaza clientes remotos); fuera de rayo no hacen nada. En
-  `~/.claude/settings.json`:
+  (rechaza clientes remotos); fuera de rayo no hacen nada. `install.ps1` los agrega
+  solo a `~/.claude/settings.json` (con respaldo; `-NoClaudeHooks` para no tocarlo,
+  `-Uninstall` los quita). Quedan así:
 
   ```json
   "hooks": {
@@ -134,6 +135,14 @@ Ver [`rayo.conf.example`](rayo.conf.example).
 - `install.ps1` pone junto al exe `conpty.dll` + `OpenConsole.exe` del paquete NuGet
   oficial de Microsoft (verifica la firma): ~10–25% más rápido con salida grande que
   el ConPTY de Windows. `-NoConpty` para no usarlos.
+- **Autoupdate desde git**: `install.ps1` graba en el exe la carpeta del repo y el
+  commit compilado. Al abrir (como mucho cada 6 h) rayo hace `git fetch`; si hay
+  commits nuevos, locales o del remoto, corre `install.ps1 -Update` escondido y con
+  prioridad baja: `git pull --ff-only` solo si el árbol está limpio, compila e
+  instala. La versión nueva se usa al reabrir rayo (nunca cierra pestañas) y un
+  punto verde en el botón de ajustes avisa. Se apaga en ajustes → "Actualizar
+  solo". Salida del último intento en `%APPDATA%\rayo\update.log`. Para publicar
+  un exe sin rutas de esta máquina: `install.ps1 -NoAutoUpdate`.
 - Si rayo se cae por un error, lo anota en `%APPDATA%\rayo\crash.log` y lo avisa.
 - Sin marco de Windows: barra propia con pestañas y botones dibujada en el mismo
   framebuffer. Esquinas redondeadas y borde vía DWM en Windows 11.
