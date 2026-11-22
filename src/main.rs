@@ -9,6 +9,8 @@ mod link;
 mod render;
 mod search;
 mod session;
+mod settings;
+mod themes;
 mod win32;
 
 use std::borrow::Cow;
@@ -240,6 +242,10 @@ struct Win {
     /// Carpetas del arbol de procesos de la pestaña (perezosas, ver `link::Bases`).
     link_bases: Option<link::Bases>,
     search: Option<Search>,
+    /// Tema y opciones del panel (se guardan en prefs).
+    cfg: Config,
+    /// Panel de configuracion abierto, con lo que hay bajo el mouse.
+    settings: Option<settings::Item>,
 }
 
 impl Win {
@@ -508,15 +514,140 @@ impl Win {
         }
     }
 
-    fn bar_hit(&self, x: f64, y: f64) -> Hit {
+    fn layout(&self) -> Layout {
         Layout::new(
             self.r.width,
             self.r.top,
             self.scale,
             self.tabs.len(),
             self.search.is_some(),
+            self.cfg.mic,
         )
-        .hit(x, y)
+    }
+
+    fn bar_hit(&self, x: f64, y: f64) -> Hit {
+        self.layout().hit(x, y)
+    }
+
+    fn panel(&self) -> settings::Panel {
+        settings::Panel::new(
+            self.layout().gear(),
+            self.r.top,
+            self.r.width,
+            self.scale,
+            self.r.ui.cell_h,
+        )
+    }
+
+    fn panel_contains(&self, x: f64, y: f64) -> bool {
+        self.settings.is_some() && self.panel().contains(x, y)
+    }
+
+    fn settings_toggle(&mut self) {
+        if self.settings.is_some() {
+            return self.settings_close();
+        }
+        self.settings = Some(settings::Item::None);
+        self.clear_link();
+        self.r.overlay_dirty = true;
+        self.bar_dirty = true;
+        self.window.request_redraw();
+    }
+
+    fn settings_close(&mut self) {
+        if self.settings.take().is_some() {
+            self.r.overlay = None;
+            self.r.force_full = true;
+            self.bar_dirty = true;
+            self.window.request_redraw();
+        }
+    }
+
+    fn settings_hover(&mut self, it: settings::Item) {
+        if self.settings.is_some_and(|h| h != it) {
+            self.settings = Some(it);
+            self.r.overlay_dirty = true;
+            self.window.request_redraw();
+        }
+    }
+
+    /// Click en el panel: aplica al instante y guarda en prefs.
+    fn settings_pick(&mut self, it: settings::Item) {
+        match it {
+            settings::Item::None => return,
+            settings::Item::Theme(i) => {
+                self.cfg.set_theme(i);
+                self.r.set_colors(&self.cfg);
+                let c = &self.cfg;
+                win32::style(&self.window, mix(c.bg, c.fg, 40), !c.light);
+            }
+            settings::Item::Mic => self.cfg.mic = !self.cfg.mic,
+            settings::Item::SelectDelete => self.cfg.select_delete = !self.cfg.select_delete,
+        }
+        self.cfg.save_prefs();
+        self.r.force_full = true;
+        self.bar_dirty = true;
+        self.window.request_redraw();
+    }
+
+    /// Retroceso/Supr con texto marcado en la linea del cursor: lleva el cursor
+    /// justo despues de lo marcado y manda un retroceso por caracter. El shell
+    /// no deja borrar el prompt, asi que marcar de mas no rompe nada.
+    /// `false` = no aplica (otra linea, vim, cursor oculto): tecla normal.
+    fn delete_selection(&mut self) -> bool {
+        let term = self.tab().term.lock();
+        let mode = *term.mode();
+        if mode.contains(TermMode::ALT_SCREEN) || !mode.contains(TermMode::SHOW_CURSOR) {
+            return false;
+        }
+        let Some(sel) = term.selection.as_ref().and_then(|s| s.to_range(&term)) else {
+            return false;
+        };
+        let cur = term.grid().cursor.point;
+        if sel.is_block || sel.start.line != cur.line || sel.end.line != cur.line {
+            return false;
+        }
+        let cells = search::row(&term, cur.line.0, false);
+        drop(term);
+        // Blancos al final de la linea no son texto: la flecha no pasa del final.
+        let last = cells
+            .iter()
+            .rev()
+            .find(|&&(_, c)| c != ' ' && c != '\0')
+            .map_or(0, |&(col, _)| col)
+            .max(cur.column.0.saturating_sub(1));
+        let (a, b) = (sel.start.column.0, sel.end.column.0.min(last));
+        if a > b {
+            return false;
+        }
+        let n = cells
+            .iter()
+            .filter(|&&(col, _)| col >= a && col <= b)
+            .count();
+        // Movimientos en caracteres (no celdas: los anchos ocupan dos).
+        let at = cells
+            .iter()
+            .position(|&(col, _)| col >= cur.column.0)
+            .unwrap_or(cells.len());
+        let to = cells
+            .iter()
+            .position(|&(col, _)| col > b)
+            .unwrap_or(cells.len());
+        let (left, right) = if mode.contains(TermMode::APP_CURSOR) {
+            ("\x1bOD", "\x1bOC")
+        } else {
+            ("\x1b[D", "\x1b[C")
+        };
+        let mut out = if to >= at {
+            right.repeat(to - at)
+        } else {
+            left.repeat(at - to)
+        };
+        out.push_str(&"\x7f".repeat(n));
+        self.scroll_bottom();
+        self.send(out.into_bytes());
+        self.window.request_redraw();
+        true
     }
 
     /// Borde para redimensionar (la ventana no tiene marco de Windows).
@@ -625,6 +756,16 @@ impl Win {
             self.link_at = None;
             self.update_link();
         }
+        let panel = self.settings.map(|hover| {
+            let st = settings::State {
+                theme: self.cfg.theme,
+                mic: self.cfg.mic,
+                select_delete: self.cfg.select_delete,
+                hover,
+            };
+            (self.panel(), st)
+        });
+        self.r.overlay = panel.as_ref().map(|(p, _)| p.span());
         let Ok(mut buf) = self.surface.buffer_mut() else {
             return;
         };
@@ -639,6 +780,12 @@ impl Win {
             let mut term = self.tabs[self.active].term.lock();
             self.r.draw(&mut buf, &mut term, self.focused, lost)
         };
+        // Lo que tapa el panel se acaba de repintar: dibujarlo encima.
+        if let Some((p, st)) = &panel
+            && !rects.is_empty()
+        {
+            self.r.draw_panel(&mut buf, p, st);
+        }
         if bar {
             self.bar_dirty = false;
             let infos: Vec<TabInfo> = self
@@ -665,6 +812,8 @@ impl Win {
                 hover,
                 self.maximized,
                 sv.as_ref(),
+                self.cfg.mic,
+                self.settings.is_some(),
             ));
         }
         if !rects.is_empty() {
@@ -675,6 +824,9 @@ impl Win {
     fn on_key(&mut self, ev: KeyEvent) {
         if ev.state != ElementState::Pressed {
             return;
+        }
+        if self.settings.is_some() && ev.logical_key == Key::Named(NamedKey::Escape) {
+            return self.settings_close();
         }
         if self.search.is_some() && self.search_key(&ev) {
             return;
@@ -747,6 +899,18 @@ impl Win {
             }
         }
         if self.search.is_some() {
+            return;
+        }
+        if self.cfg.select_delete
+            && !ctrl
+            && !alt
+            && !shift
+            && matches!(
+                ev.logical_key,
+                Key::Named(NamedKey::Backspace | NamedKey::Delete)
+            )
+            && self.delete_selection()
+        {
             return;
         }
         let app_cursor = self.tab().term.lock().mode().contains(TermMode::APP_CURSOR);
@@ -881,7 +1045,8 @@ impl Win {
     /// Con Ctrl apretado: subraya la URL o ruta existente bajo el mouse.
     fn update_link(&mut self) {
         let (x, y) = self.mouse;
-        let over_term = y >= self.r.top as f64 && self.edge(x, y).is_none();
+        let over_term =
+            y >= self.r.top as f64 && self.edge(x, y).is_none() && !self.panel_contains(x, y);
         if !self.mods.control_key() || !over_term || self.selecting || self.drag_tab.is_some() {
             if self.link.is_some() {
                 self.clear_link();
@@ -944,6 +1109,16 @@ impl Win {
         }
         if self.selecting || self.pressed.is_some() {
             return self.term_motion(x, y);
+        }
+        if self.settings.is_some() {
+            let p = self.panel();
+            if p.contains(x, y) {
+                self.settings_hover(p.hit(x, y));
+                self.set_hover(Hit::None);
+                self.set_cursor(CursorIcon::Default);
+                return;
+            }
+            self.settings_hover(settings::Item::None);
         }
         if let Some(d) = self.edge(x, y) {
             self.set_hover(Hit::None);
@@ -1009,7 +1184,13 @@ impl Win {
             }
             (
                 MouseButton::Left,
-                Hit::TabClose(_) | Hit::New | Hit::Mic | Hit::Min | Hit::Max | Hit::Close,
+                Hit::TabClose(_)
+                | Hit::New
+                | Hit::Mic
+                | Hit::Settings
+                | Hit::Min
+                | Hit::Max
+                | Hit::Close,
             ) => {
                 self.bar_press = hit;
                 self.bar_dirty = true;
@@ -1032,6 +1213,7 @@ impl Win {
             Hit::TabClose(i) => self.close_tab(i),
             Hit::New => self.new_tab(),
             Hit::Mic => win32::dictate(),
+            Hit::Settings => self.settings_toggle(),
             Hit::Min => self.window.set_minimized(true),
             Hit::Max => self.window.set_maximized(!self.maximized),
             Hit::Close => self.quit(),
@@ -1060,6 +1242,24 @@ impl Win {
             {
                 let _ = self.window.drag_resize_window(d);
                 return;
+            }
+            // Panel abierto: click adentro lo usa; afuera lo cierra (en la
+            // terminal ese click no hace nada mas; en la barra sigue normal).
+            if self.settings.is_some() {
+                let p = self.panel();
+                if p.contains(x, y) {
+                    if button == MouseButton::Left {
+                        self.settings_pick(p.hit(x, y));
+                    }
+                    return;
+                }
+                let on_gear = y < self.r.top as f64 && self.bar_hit(x, y) == Hit::Settings;
+                if !on_gear {
+                    self.settings_close();
+                    if y >= self.r.top as f64 {
+                        return;
+                    }
+                }
             }
             if y < self.r.top as f64 {
                 return self.on_bar_press(button, x, y);
@@ -1130,7 +1330,7 @@ impl Win {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.mouse.1 < self.r.top as f64 {
+        if self.mouse.1 < self.r.top as f64 || self.panel_contains(self.mouse.0, self.mouse.1) {
             return;
         }
         let lines = match delta {
@@ -1259,7 +1459,7 @@ impl App {
             .with_visible(false);
         let window = Rc::new(el.create_window(attrs)?);
         scale = window.scale_factor();
-        win32::style(&window, mix(cfg.bg, cfg.fg, 40));
+        win32::style(&window, mix(cfg.bg, cfg.fg, 40), !cfg.light);
         window.set_ime_allowed(true);
 
         let ctx = softbuffer::Context::new(window.clone())?;
@@ -1318,6 +1518,8 @@ impl App {
             link_at: None,
             link_bases: None,
             search: None,
+            cfg: cfg.clone(),
+            settings: None,
         };
         w.set_scale(scale);
         w.r.resize(iw, ih);

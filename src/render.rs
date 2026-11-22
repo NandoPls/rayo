@@ -16,6 +16,7 @@ use crate::bar::{self, Hit, Layout, SearchView, TabInfo, Theme};
 use crate::boxdraw;
 use crate::config::Config;
 use crate::font::{Fonts, Glyph};
+use crate::settings::{Panel, State};
 
 /// Vista mutable del framebuffer con rectangulo de recorte.
 pub struct Canvas<'a> {
@@ -89,6 +90,12 @@ impl<'a> Canvas<'a> {
 
     /// Rectangulo con esquinas redondeadas y antialias.
     pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: u32) {
+        self.round_rect_alpha(x, y, w, h, r, c, 255);
+    }
+
+    /// `round_rect` translucido (opacidad `a`, 0-255).
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: u32, a: u8) {
         let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0);
         let (x0, y0) = (x as f32 + r, y as f32 + r);
         let (x1, y1) = ((x + w) as f32 - r, (y + h) as f32 - r);
@@ -99,7 +106,7 @@ impl<'a> Canvas<'a> {
                 let fx = px as f32 + 0.5;
                 let dx = (x0 - fx).max(fx - x1).max(0.0);
                 let cov = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-                self.blend(px, py, c, (cov * 255.0) as u8);
+                self.blend(px, py, c, (cov * a as f32) as u8);
             }
         }
     }
@@ -196,6 +203,11 @@ pub struct Renderer {
     last_link: Option<(usize, usize, usize)>,
     last_sel: Option<SelectionRange>,
     dirty: Vec<bool>,
+    /// Filas de pantalla (y0, y1) tapadas por el panel de configuracion: se
+    /// repintan siempre que se dibuja algo, para pintar el panel encima limpio.
+    pub overlay: Option<(i32, i32)>,
+    /// El panel cambio: repintar lo que tapa aunque la terminal no cambie.
+    pub overlay_dirty: bool,
 }
 
 impl Renderer {
@@ -218,7 +230,17 @@ impl Renderer {
             last_link: None,
             last_sel: None,
             dirty: Vec::new(),
+            overlay: None,
+            overlay_dirty: false,
         }
+    }
+
+    /// Cambio de tema en vivo.
+    pub fn set_colors(&mut self, cfg: &Config) {
+        self.theme = Theme::new(cfg.bg, cfg.fg, cfg.cursor);
+        self.palette = build_palette(cfg);
+        self.selection_bg = cfg.selection;
+        self.force_full = true;
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -302,6 +324,20 @@ impl Renderer {
                 }
             }
             self.last_link = self.link;
+        }
+        if let Some((y0, y1)) = self.overlay
+            && (full || std::mem::take(&mut self.overlay_dirty) || self.dirty.iter().any(|&d| d))
+        {
+            let (ch, base) = (self.fonts.cell_h as i32, (self.top + self.pad) as i32);
+            if y0 < base || y1 > base + self.rows as i32 * ch {
+                // Toca el margen, que solo se pinta en un repintado completo.
+                full = true;
+            } else {
+                let (r0, r1) = ((y0 - base) / ch, (y1 - base + ch - 1) / ch);
+                for r in r0.max(0) as usize..(r1.max(0) as usize).min(self.rows) {
+                    self.dirty[r] = true;
+                }
+            }
         }
         if full {
             self.dirty.iter_mut().for_each(|d| *d = true);
@@ -483,7 +519,14 @@ impl Renderer {
         rects
     }
 
+    /// Panel de configuracion encima de lo ya dibujado.
+    pub fn draw_panel(&mut self, buf: &mut [u32], p: &Panel, st: &State) {
+        let mut cv = Canvas::new(buf, self.width, self.height);
+        p.draw(&mut cv, &mut self.ui, &self.theme, st);
+    }
+
     /// Dibuja la barra de pestañas completa. Devuelve su rectangulo.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_bar(
         &mut self,
         buf: &mut [u32],
@@ -492,6 +535,8 @@ impl Renderer {
         hover: Hit,
         maximized: bool,
         search: Option<&SearchView>,
+        mic: bool,
+        settings_open: bool,
     ) -> Option<Rect> {
         let h = self.top.min(self.height);
         let (w, hh) = (
@@ -504,6 +549,7 @@ impl Renderer {
             self.scale,
             tabs.len(),
             search.is_some(),
+            mic,
         );
         let mut cv = Canvas::new(buf, self.width, self.height);
         cv.set_clip_rows(0, h as i32);
@@ -517,6 +563,7 @@ impl Renderer {
             hover,
             maximized,
             search,
+            settings_open,
         );
         Some(Rect {
             x: 0,
@@ -563,13 +610,16 @@ mod tests {
         let Some(out) = std::env::var_os("RAYO_DUMP") else {
             return;
         };
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        if let Some(t) = std::env::var_os("RAYO_DUMP_THEME") {
+            cfg.set_theme(crate::themes::find(&t.to_string_lossy()));
+        }
         let fonts = Fonts::new(None, 20.0);
         let ui = fonts.derive(15.0);
         let mut r = Renderer::new(fonts, ui, &cfg);
         r.pad = 8;
         r.top = bar::height(1.0);
-        let (w, h) = (900usize, 230usize);
+        let (w, h) = (900usize, 560usize);
         r.resize(w as u32, h as u32);
         let mut term = Term::new(
             alacritty_terminal::term::Config::default(),
@@ -599,7 +649,17 @@ mod tests {
             query: "rayo",
             failed: false,
         };
-        r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, Some(&sv));
+        let search = std::env::var_os("RAYO_DUMP_SEARCH").map(|_| &sv);
+        r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, search, true, true);
+        let l = bar::Layout::new(w, r.top, 1.0, tabs.len(), false, true);
+        let p = crate::settings::Panel::new(l.gear(), r.top, w, 1.0, r.ui.cell_h);
+        let st = crate::settings::State {
+            theme: cfg.theme,
+            mic: true,
+            select_delete: false,
+            hover: crate::settings::Item::Theme(2),
+        };
+        r.draw_panel(&mut buf, &p, &st);
         let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
         for px in buf {
             ppm.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, px as u8]);

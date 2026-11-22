@@ -114,7 +114,8 @@ fn set(hwnd: isize, attr: u32, v: u32) {
 }
 
 /// `border` en 0xRRGGBB.
-pub fn style(window: &Window, border: u32) {
+/// Esquinas redondeadas, borde del color del tema y modo oscuro/claro de DWM.
+pub fn style(window: &Window, border: u32, dark: bool) {
     let Ok(h) = window.window_handle() else {
         return;
     };
@@ -122,7 +123,7 @@ pub fn style(window: &Window, border: u32) {
         return;
     };
     let hwnd = h.hwnd.get();
-    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
     // COLORREF es 0x00BBGGRR.
     let bgr = (border & 0xff) << 16 | (border & 0xff00) | (border >> 16 & 0xff);
