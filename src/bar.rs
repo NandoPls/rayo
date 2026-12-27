@@ -1,4 +1,4 @@
-//! Barra superior propia: pestañas + botones de ventana, en lugar del marco de Windows.
+//! Barra superior propia: pestañas + botones de ventana, en lugar del marco del sistema.
 //! Layout unico compartido por el dibujo y el hit-test.
 
 use unicode_width::UnicodeWidthChar;
@@ -22,8 +22,6 @@ pub enum Hit {
     Tab(usize),
     TabClose(usize),
     New,
-    /// Dictado de Windows (Win+H).
-    Mic,
     /// Panel de configuracion.
     Settings,
     Min,
@@ -92,8 +90,6 @@ pub struct Layout {
     h: i32,
     tabs: Vec<(i32, i32)>,
     new: (i32, i32),
-    /// Boton de microfono (opcional), a la izquierda del de configuracion.
-    mic: Option<(i32, i32)>,
     /// Boton de configuracion, justo a la izquierda de los de ventana.
     gear: (i32, i32),
     /// x del primer boton de ventana; cada uno mide `bw`.
@@ -103,18 +99,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(width: usize, h: usize, s: f64, n: usize, search: bool, mic: bool) -> Layout {
+    pub fn new(width: usize, h: usize, s: f64, n: usize, search: bool) -> Layout {
         let px = |v: f64| (v * s).round() as i32;
         let bw = px(46.0);
         let btn = width as i32 - 3 * bw;
         let icon_w = px(36.0);
         let gear = (btn - icon_w - px(4.0), icon_w);
-        let mic = mic.then_some((gear.0 - icon_w, icon_w));
-        let right = mic.map_or(gear.0, |m| m.0);
         let left = px(8.0);
         let new_w = px(30.0);
         // Siempre queda un hueco libre para arrastrar la ventana.
-        let avail = (right - left - new_w - px(64.0)).max(0);
+        let avail = (gear.0 - left - new_w - px(64.0)).max(0);
         let tw = if n == 0 {
             0
         } else {
@@ -125,7 +119,6 @@ impl Layout {
             h: h as i32,
             tabs: (0..n as i32).map(|i| (left + i * tw, tw)).collect(),
             new: (left + n as i32 * tw + px(2.0), new_w),
-            mic,
             gear,
             btn,
             bw,
@@ -135,7 +128,7 @@ impl Layout {
 
     /// Caja de busqueda: (x, y, w, h).
     fn search_box(&self) -> (i32, i32, i32, i32) {
-        let right = self.mic.map_or(self.gear.0, |m| m.0);
+        let right = self.gear.0;
         let w = self.px(300.0).min(right - self.px(16.0)).max(0);
         let (_, y, _, h) = self.pill((0, 0));
         (right - self.px(8.0) - w, y, w, h)
@@ -182,12 +175,6 @@ impl Layout {
         }
         if x >= self.gear.0 && x < self.gear.0 + self.gear.1 {
             return Hit::Settings;
-        }
-        if let Some((mx, mw)) = self.mic
-            && x >= mx
-            && x < mx + mw
-        {
-            return Hit::Mic;
         }
         for (i, &t) in self.tabs.iter().enumerate() {
             if x >= t.0 && x < t.0 + t.1 {
@@ -376,10 +363,6 @@ pub fn draw(
         );
     }
 
-    if let Some(mic) = l.mic {
-        draw_mic(cv, l, th, mic, hover == Hit::Mic);
-    }
-
     draw_window_buttons(cv, l, th, hover, maximized);
 
     if let Some(sv) = search {
@@ -387,43 +370,7 @@ pub fn draw(
     }
 }
 
-/// Microfono: capsula + soporte en U + pie.
-fn draw_mic(cv: &mut Canvas, l: &Layout, th: &Theme, mic: (i32, i32), mhov: bool) {
-    let r = l.px(6.0) as f32;
-    let t = (l.s as f32).max(1.0);
-    let ti = t.round() as i32;
-    let (mx, my, mw, mh) = l.pill(mic);
-    if mhov {
-        cv.round_rect(mx, my, mw, mh, r, th.hover);
-    }
-    let mc = if mhov { th.fg } else { th.dim };
-    let (cx, cy) = (mx + mw / 2, my + mh / 2 - l.px(2.0));
-    let (bw, bh) = (l.px(6.0), l.px(9.0));
-    cv.round_rect(
-        cx - bw / 2,
-        cy - bh + l.px(2.0),
-        bw,
-        bh,
-        bw as f32 / 2.0,
-        mc,
-    );
-    let ra = l.px(5.0) as f32;
-    let (fx, fy) = (cx as f32, cy as f32);
-    let pts: Vec<(f32, f32)> = (0..=6)
-        .map(|k| {
-            let a = std::f32::consts::PI * k as f32 / 6.0;
-            (fx + ra * a.cos(), fy + ra * a.sin())
-        })
-        .collect();
-    for w in pts.windows(2) {
-        cv.line(w[0].0, w[0].1, w[1].0, w[1].1, t, mc);
-    }
-    let stem = cy + ra as i32;
-    cv.fill(cx - ti / 2, stem, ti, l.px(3.0), mc);
-    cv.fill(cx - l.px(3.0), stem + l.px(3.0), l.px(6.0) + 1, ti, mc);
-}
-
-/// Minimizar / maximizar / cerrar (estilo Windows 11, lineas finas).
+/// Minimizar / maximizar / cerrar (lineas finas).
 fn draw_window_buttons(cv: &mut Canvas, l: &Layout, th: &Theme, hover: Hit, maximized: bool) {
     let t = (l.s as f32).max(1.0);
     let ti = t.round() as i32;

@@ -1,5 +1,5 @@
 //! Ctrl+click: URLs y rutas `archivo:linea` (como las que imprime Claude Code,
-//! rustc, tsc, MSVC...). Todo local: solo se mira si el archivo existe.
+//! rustc, tsc, gcc...). Todo local: solo se mira si el archivo existe.
 
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,7 @@ impl Bases {
     fn get(&mut self) -> &[PathBuf] {
         let pid = self.pid;
         self.dirs
-            .get_or_insert_with(|| pid.map(crate::win32::tree_cwds).unwrap_or_default())
+            .get_or_insert_with(|| pid.map(crate::linux::tree_cwds).unwrap_or_default())
     }
 }
 
@@ -240,7 +240,7 @@ fn file(tok: &[char], bases: &mut Bases) -> Option<(usize, usize, Target)> {
         s += 1;
     }
     let text = |s: usize, e: usize| tok[s..=e].iter().collect::<String>();
-    // MSVC/dotnet: archivo(12) o archivo(12,5).
+    // tsc/dotnet: archivo(12) o archivo(12,5).
     let mut line = None;
     let mut col = None;
     let mut path_end;
@@ -264,7 +264,7 @@ fn file(tok: &[char], bases: &mut Bases) -> Option<(usize, usize, Target)> {
             continue;
         }
         path_end = e;
-        // archivo:12 o archivo:12:5 (sin confundir el C: de la unidad).
+        // archivo:12 o archivo:12:5.
         let mut parts: Vec<&str> = t.rsplitn(3, ':').collect();
         parts.reverse();
         let nums: Vec<Option<u32>> = parts.iter().skip(1).map(|p| num(p)).collect();
@@ -308,7 +308,7 @@ fn looks_like_path(p: &str) -> bool {
     if p.starts_with('-') || p.len() < 2 {
         return false;
     }
-    if p.contains('/') || p.contains('\\') {
+    if p.contains('/') {
         return true;
     }
     // Sin separador: nombre.extension con letras (descarta "1.5", "v2.0").
@@ -321,9 +321,9 @@ fn looks_like_path(p: &str) -> bool {
 }
 
 fn resolve(raw: &str, bases: &mut Bases) -> Option<PathBuf> {
-    let raw = raw.strip_prefix("file:///").unwrap_or(raw);
-    let p = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        PathBuf::from(std::env::var_os("USERPROFILE")?).join(rest)
+    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    let p = if let Some(rest) = raw.strip_prefix("~/") {
+        PathBuf::from(std::env::var_os("HOME")?).join(rest)
     } else {
         PathBuf::from(raw)
     };
@@ -338,20 +338,18 @@ const SHELL_EXT: &[&str] = &[
     "wav", "html", "htm", "docx", "xlsx", "pptx", "zip",
 ];
 
-/// VS Code si esta instalado (`code.cmd` en PATH).
+/// VS Code (o VSCodium) si esta en PATH.
 fn code_cmd() -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("code.cmd"))
-        .find(|p| p.is_file())
+    let path = std::env::var_os("PATH")?;
+    ["code", "codium"].iter().find_map(|n| {
+        std::env::split_paths(&path)
+            .map(|d| d.join(n))
+            .find(|p| p.is_file())
+    })
 }
 
 fn spawn(prog: &Path, args: &[String]) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new(prog)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    crate::linux::launch(std::process::Command::new(prog).args(args));
 }
 
 /// `editor` de la config: plantilla con {file}, {line}, {col}.
@@ -369,7 +367,8 @@ fn run_editor(tpl: &str, path: &Path, line: u32, col: u32) {
     spawn(Path::new(&prog), &args);
 }
 
-fn split_args(s: &str) -> Vec<String> {
+/// Separa por espacios respetando comillas dobles.
+pub fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -392,7 +391,7 @@ fn split_args(s: &str) -> Vec<String> {
 
 pub fn open(t: &Target, editor: Option<&str>) {
     match t {
-        Target::Url(u) => crate::win32::shell_open(u.as_ref()),
+        Target::Url(u) => crate::linux::open(u.as_ref()),
         Target::File { path, line, col } => {
             let ext = path
                 .extension()
@@ -400,7 +399,7 @@ pub fn open(t: &Target, editor: Option<&str>) {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if path.is_dir() || SHELL_EXT.contains(&ext.as_str()) {
-                return crate::win32::shell_open(path.as_os_str());
+                return crate::linux::open(path.as_os_str());
             }
             let (l, c) = (line.unwrap_or(1), col.unwrap_or(1));
             if let Some(tpl) = editor {
@@ -408,7 +407,7 @@ pub fn open(t: &Target, editor: Option<&str>) {
             }
             match code_cmd() {
                 Some(code) => spawn(&code, &["-g".into(), format!("{}:{l}:{c}", path.display())]),
-                None => crate::win32::shell_open(path.as_os_str()),
+                None => crate::linux::open(path.as_os_str()),
             }
         }
     }
@@ -472,12 +471,8 @@ mod tests {
     #[test]
     fn plantilla_editor() {
         assert_eq!(
-            split_args(r#""C:\Program Files\Notepad++\notepad++.exe" -n{line} "{file}""#),
-            [
-                "C:\\Program Files\\Notepad++\\notepad++.exe",
-                "-n{line}",
-                "{file}"
-            ]
+            split_args(r#""/opt/mi editor/bin/ed" -n{line} "{file}""#),
+            ["/opt/mi editor/bin/ed", "-n{line}", "{file}"]
         );
     }
 
@@ -510,14 +505,14 @@ mod tests {
             Some(("src/link.rs".into(), None, None))
         );
         assert_eq!(
-            at("error en src\\font.rs(33,7): x", "src", &b),
-            Some(("src\\font.rs(33,7)".into(), Some(33), Some(7)))
+            at("error en src/font.rs(33,7): x", "src", &b),
+            Some(("src/font.rs(33,7)".into(), Some(33), Some(7)))
         );
         assert_eq!(
             at("ver Cargo.toml:12-20.", "Cargo", &b),
             Some(("Cargo.toml:12-20".into(), Some(12), None))
         );
-        let abs = format!("{}\\README.md:3", root.display());
+        let abs = format!("{}/README.md:3", root.display());
         assert_eq!(
             at(&format!("x {abs} y"), "README", &[]).map(|r| r.1),
             Some(Some(3))

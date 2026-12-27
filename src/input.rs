@@ -102,14 +102,6 @@ pub fn encode(ev: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Option<V
 
     let text = ev.text.as_deref().filter(|t| !t.is_empty());
 
-    // AltGr en Windows llega como Ctrl+Alt: mandar el texto tal cual (ej. @ en teclado ES).
-    if ctrl
-        && alt
-        && let Some(t) = text.filter(|t| !t.chars().any(char::is_control))
-    {
-        return Some(t.as_bytes().to_vec());
-    }
-
     if ctrl {
         let Key::Character(s) = ev.key_without_modifiers() else {
             return None;

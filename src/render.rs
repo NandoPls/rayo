@@ -1,4 +1,4 @@
-//! Render por CPU directo al buffer de softbuffer. Solo redibuja filas dañadas
+//! Render por CPU a un framebuffer propio. Solo redibuja filas dañadas
 //! (damage tracking de alacritty_terminal) y presenta solo esos rectangulos.
 
 use std::num::NonZeroU32;
@@ -139,9 +139,11 @@ impl<'a> Canvas<'a> {
             if yy < self.clip.1 || yy >= self.clip.3 {
                 continue;
             }
-            let src = &g.data[row * g.w..(row + 1) * g.w];
-            for (col, &a) in src.iter().enumerate() {
+            let span = row * g.w..(row + 1) * g.w;
+            let rgb = g.color.as_ref().map(|v| &v[span.clone()]);
+            for (col, &a) in g.data[span].iter().enumerate() {
                 if a != 0 {
+                    let c = rgb.map_or(c, |v| v[col]);
                     self.blend(x + col as i32, yy, c, a);
                 }
             }
@@ -538,7 +540,6 @@ impl Renderer {
         hover: Hit,
         maximized: bool,
         search: Option<&SearchView>,
-        mic: bool,
         settings_open: bool,
     ) -> Option<Rect> {
         let h = self.top.min(self.height);
@@ -552,7 +553,6 @@ impl Renderer {
             self.scale,
             tabs.len(),
             search.is_some(),
-            mic,
         );
         let mut cv = Canvas::new(buf, self.width, self.height);
         cv.set_clip_rows(0, h as i32);
@@ -598,6 +598,7 @@ mod tests {
             w: 4,
             h: 6,
             data: vec![200; 24],
+            color: None,
         };
         cv.set_clip_rows(6, 12);
         cv.glyph(2, 6, &g, 0xffffff);
@@ -633,7 +634,7 @@ mod tests {
         let mut p: Processor = Processor::new();
         p.advance(
             &mut term,
-            "normal \x1b[3mitálica con g y j\x1b[0m \x1b[1;3mnegrita itálica\x1b[0m\r\n  ⎿  src/main.rs:120:5 abre en VS Code\r\n● Update(src/link.rs)\r\n"
+            "normal \x1b[3mitálica con g y j\x1b[0m \x1b[1;3mnegrita itálica\x1b[0m\r\n  ⎿  src/main.rs:120:5 abre en VS Code\r\n● Update(src/link.rs)\r\nemoji 🚀✅😀 漢字 ⚡ \u{e0b0}\u{f09b} → ✳ ⏺\r\n"
                 .as_bytes(),
         );
         r.link = vec![(1, 5, 21)];
@@ -641,7 +642,7 @@ mod tests {
         r.draw(&mut buf, &mut term, true, true);
         let tabs = [
             TabInfo {
-                title: "pwsh",
+                title: "fish",
                 mark: bar::Mark::Working,
             },
             TabInfo {
@@ -663,12 +664,11 @@ mod tests {
         };
         let search = std::env::var_os("RAYO_DUMP_SEARCH").map(|_| &sv);
         r.gear_badge = true;
-        r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, search, true, true);
-        let l = bar::Layout::new(w, r.top, 1.0, tabs.len(), false, true);
+        r.draw_bar(&mut buf, &tabs, 0, Hit::None, false, search, true);
+        let l = bar::Layout::new(w, r.top, 1.0, tabs.len(), false);
         let p = crate::settings::Panel::new(l.gear(), r.top, w, 1.0, r.ui.cell_h);
         let st = crate::settings::State {
             theme: cfg.theme,
-            mic: true,
             select_delete: false,
             auto_update: true,
             update_note: "Versión nueva al reabrir",

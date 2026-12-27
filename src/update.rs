@@ -1,11 +1,10 @@
-//! Autoupdate desde git. `install.ps1` graba en el exe la carpeta del repo
+//! Autoupdate desde git. `install.sh` graba en el binario la carpeta del repo
 //! (`RAYO_SRC`) y el commit compilado (`RAYO_COMMIT`). Al abrir, como mucho cada
 //! 6 horas: `git fetch`; si hay commits nuevos (locales o del remoto), corre
-//! `install.ps1 -Update` escondido y con prioridad baja (pull + build + instalar).
+//! `install.sh --update` en segundo plano y con prioridad baja (pull + build + instalar).
 //! La version nueva se usa al volver a abrir rayo: nunca se cierran pestañas.
-//! Un exe sin esas variables (build de desarrollo, release publicado) no hace nada.
+//! Un binario sin esas variables (build de desarrollo, release publicado) no hace nada.
 
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -20,9 +19,6 @@ const DELAY: Duration = Duration::from_secs(20);
 /// Un lock mas viejo que esto es de una actualizacion que murio a medias.
 const STALE_LOCK: Duration = Duration::from_secs(30 * 60);
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
     /// Version nueva instalada: se usa al reabrir.
@@ -30,22 +26,15 @@ pub enum Outcome {
     Failed,
 }
 
-/// Este exe sabe actualizarse: compilado por install.ps1 y corriendo desde la
+/// Este binario sabe actualizarse: compilado por install.sh y corriendo desde la
 /// carpeta de instalacion (no un build de desarrollo).
 pub fn available() -> bool {
     let (Some(src), Some(_)) = (SRC, COMMIT) else {
         return false;
     };
-    let installed =
-        std::env::var_os("LOCALAPPDATA").map(|d| Path::new(&d).join("Programs").join("rayo"));
-    let here = std::env::current_exe().ok();
-    let same = match (installed, here.as_deref().and_then(Path::parent)) {
-        (Some(a), Some(b)) => a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
-    };
-    same && Path::new(src).join("install.ps1").is_file()
+    let installed = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin/rayo"));
+    let same = installed.is_some() && installed.as_deref() == crate::linux::exe();
+    same && Path::new(src).join("install.sh").is_file()
 }
 
 fn git(src: &str, args: &[&str]) -> Option<String> {
@@ -55,7 +44,8 @@ fn git(src: &str, args: &[&str]) -> Option<String> {
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        // Sin terminal no se puede escribir una clave: fallar en vez de esperar.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?;
     out.status
@@ -63,7 +53,7 @@ fn git(src: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Commits en `to` que el exe no tiene.
+/// Commits en `to` que el binario no tiene.
 fn ahead(src: &str, built: &str, to: &str) -> usize {
     git(src, &["rev-list", "--count", &format!("{built}..{to}")])
         .and_then(|n| n.parse().ok())
@@ -137,27 +127,21 @@ pub fn spawn(on_done: impl FnOnce(Outcome) + Send + 'static) {
 }
 
 fn install(src: &str) -> bool {
-    let script = Path::new(src).join("install.ps1");
+    let script = Path::new(src).join("install.sh");
     let log = dir().map(|d| d.join("update.log"));
     let out = log
         .as_ref()
         .and_then(|l| std::fs::File::create(l).ok())
         .map_or_else(Stdio::null, Stdio::from);
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
+    Command::new("nice")
+        .args(["-n", "15", "bash"])
         .arg(script)
-        .arg("-Update")
+        .arg("--update")
         .current_dir(src)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .status()
         .is_ok_and(|s| s.success())
 }

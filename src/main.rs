@@ -1,5 +1,3 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
 mod bar;
 mod boxdraw;
 mod claude;
@@ -8,13 +6,14 @@ mod crash;
 mod font;
 mod input;
 mod link;
+mod linux;
 mod render;
 mod search;
 mod session;
 mod settings;
 mod themes;
 mod update;
-mod win32;
+mod wayland;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -34,20 +33,20 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
-use clipboard_win::formats;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-use winit::window::{CursorIcon, Icon, ResizeDirection, UserAttentionType, Window, WindowId};
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, Window, WindowId};
 
 use crate::bar::{Hit, Layout, Mark, SearchView, TabInfo};
 use crate::config::Config;
 use crate::font::Fonts;
-use crate::render::{Renderer, mix};
+use crate::render::Renderer;
+use crate::wayland::{Clipboard, Paste};
 
 const TITLE: &str = "rayo";
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -60,11 +59,13 @@ enum Ev {
     Claude(u64, claude::State),
     /// Termino una actualizacion (ver `update`).
     Updated(update::Outcome),
+    /// Archivos soltados sobre la ventana.
+    Dropped(Vec<PathBuf>),
 }
 
 /// Puente: eventos del hilo PTY -> loop de winit.
 /// Los Wakeup se colapsan: como mucho uno pendiente en la cola. Sin esto, salida
-/// masiva inunda la cola de mensajes y Windows nunca entrega WM_PAINT.
+/// masiva inunda la cola de eventos y no se atiende el teclado.
 #[derive(Clone)]
 struct Proxy {
     tx: EventLoopProxy<Ev>,
@@ -103,13 +104,13 @@ fn font_px(pt: f32, scale: f64) -> f32 {
 }
 
 fn new_window() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = linux::exe() {
         // `--new`: ventana limpia, sin reabrir la sesion guardada.
-        let _ = std::process::Command::new(exe).arg("--new").spawn();
+        linux::launch(std::process::Command::new(exe).arg("--new"));
     }
 }
 
-/// "pwsh.exe -NoLogo" -> "pwsh".
+/// "/usr/bin/fish -l" -> "fish".
 fn shell_name(shell: &str) -> String {
     let first = shell.split_whitespace().next().unwrap_or(shell);
     Path::new(first.trim_matches('"'))
@@ -119,60 +120,20 @@ fn shell_name(shell: &str) -> String {
         .to_string()
 }
 
-/// `cd` en PowerShell no cambia la carpeta real del proceso, que es lo que rayo
-/// lee para guardar la sesion y abrir pestañas nuevas. Se envuelve el prompt
-/// (despues del perfil, asi respeta prompts propios) para sincronizarla.
-/// Solo si la linea del shell no trae ya su propio -Command/-File.
-fn shell_cmdline(shell: &str) -> String {
-    let name = shell_name(shell).to_ascii_lowercase();
-    let lower = shell.to_ascii_lowercase();
-    let own_cmd = ["-c ", "-command", "-file", "-f ", "-encodedcommand", "-e "]
-        .iter()
-        .any(|f| lower.contains(f));
-    if !(name == "pwsh" || name == "powershell") || own_cmd {
-        return shell.to_string();
-    }
-    const HOOK: &str = "$global:__rayoPrompt = $function:prompt; \
-        function global:prompt { \
-        if ($PWD.Provider.Name -eq 'FileSystem') { [Environment]::CurrentDirectory = $PWD.ProviderPath }; \
-        & $global:__rayoPrompt }";
-    let utf16: Vec<u8> = HOOK.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    format!("{shell} -NoExit -EncodedCommand {}", base64(&utf16))
-}
-
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16
-            | (*c.get(1).unwrap_or(&0) as u32) << 8
-            | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                T[(n >> (18 - 6 * i)) as usize & 63] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
-
-/// PowerShell/cmd ponen la ruta completa del .exe como titulo: mostrar solo el nombre.
-fn clean_title(t: String) -> String {
-    let lower = t.to_ascii_lowercase();
-    if lower.ends_with(".exe") && t.contains('\\') {
-        return shell_name(t.rsplit('\\').next().unwrap_or(&t));
-    }
-    t
-}
-
-fn quote_path(p: &str) -> String {
-    if p.contains(' ') {
-        format!("\"{p}\"")
+/// Ruta lista para pegar en un shell: entre comillas simples si hace falta.
+fn quote_path(p: &Path) -> String {
+    let p = p.to_string_lossy();
+    let safe = |c: char| c.is_alphanumeric() || "/._-+,:@%=".contains(c);
+    if p.chars().all(safe) {
+        p.into_owned()
     } else {
-        p.to_string()
+        format!("'{}'", p.replace('\'', r"'\''"))
     }
+}
+
+fn quote_paths(files: &[PathBuf]) -> String {
+    let v: Vec<String> = files.iter().map(|f| quote_path(f)).collect();
+    v.join(" ")
 }
 
 struct Tab {
@@ -227,6 +188,12 @@ struct Win {
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     _ctx: softbuffer::Context<Rc<Window>>,
+    /// Lo que se ve, completo. Wayland alterna dos buffers, asi que el que toca
+    /// presentar esta un cuadro atrasado: se le copia lo que cambio desde aqui.
+    fb: Vec<u32>,
+    /// Lo que cambio en el cuadro anterior.
+    last_rects: Vec<softbuffer::Rect>,
+    clipboard: Option<Clipboard>,
     r: Renderer,
     tabs: Vec<Tab>,
     active: usize,
@@ -316,19 +283,23 @@ impl Win {
         };
         let term = Arc::new(FairMutex::new(Term::new(tcfg, &dims, proxy.clone())));
         term.lock().is_focused = self.focused;
+        let mut cmd = link::split_args(&self.shell).into_iter();
         let opts = tty::Options {
-            shell: Some(tty::Shell::new(shell_cmdline(&self.shell), Vec::new())),
+            shell: cmd.next().map(|p| tty::Shell::new(p, cmd.collect())),
             working_directory: cwd,
             drain_on_exit: false,
             env: HashMap::from([
                 ("TERM_PROGRAM".to_string(), "rayo".to_string()),
-                ("RAYO_PIPE".to_string(), claude::pipe_name()),
+                ("TERM".to_string(), "xterm-256color".to_string()),
+                (
+                    "RAYO_SOCK".to_string(),
+                    claude::socket_path().to_string_lossy().into_owned(),
+                ),
                 ("RAYO_TAB".to_string(), id.to_string()),
             ]),
-            escape_args: false,
         };
         let pty = tty::new(&opts, self.wsize(), id)?;
-        let pid = pty.child_watcher().pid().map(|p| p.get());
+        let pid = Some(pty.child().id());
         let pty_loop = PtyLoop::new(term.clone(), proxy, pty, false, false)?;
         let notifier = Notifier(pty_loop.channel());
         pty_loop.spawn();
@@ -352,7 +323,7 @@ impl Win {
             .tabs
             .get(self.active)
             .and_then(|t| t.pid)
-            .and_then(win32::process_cwd)
+            .and_then(linux::process_cwd)
             .or(self.cwd.clone());
         if let Err(e) = self.spawn_tab(cwd) {
             eprintln!("rayo: {e}");
@@ -422,7 +393,7 @@ impl Win {
         let dirs: Vec<PathBuf> = self
             .tabs
             .iter()
-            .filter_map(|t| t.pid.and_then(win32::process_cwd).or(self.cwd.clone()))
+            .filter_map(|t| t.pid.and_then(linux::process_cwd).or(self.cwd.clone()))
             .collect();
         if !dirs.is_empty() {
             session::save(&dirs, self.active.min(dirs.len() - 1));
@@ -499,9 +470,22 @@ impl Win {
         };
         term.selection = None;
         drop(term);
-        let _ = clipboard_win::set_clipboard_string(&text.replace('\n', "\r\n"));
+        self.set_clip(&text);
         self.window.request_redraw();
         true
+    }
+
+    fn set_clip(&self, text: &str) {
+        if let Some(c) = &self.clipboard {
+            c.set_text(text);
+        }
+    }
+
+    fn clip_text(&self) -> String {
+        self.clipboard
+            .as_ref()
+            .and_then(Clipboard::text)
+            .unwrap_or_default()
     }
 
     fn paste_text(&mut self, text: &str) {
@@ -522,25 +506,15 @@ impl Win {
     }
 
     fn paste(&mut self) {
-        if let Ok(text) = clipboard_win::get_clipboard_string()
-            && !text.is_empty()
-        {
-            return self.paste_text(&text);
-        }
-        // Imagen (Lightshot, recortes, navegador): Claude Code en Windows la
-        // lee del portapapeles con Alt+V, no con Ctrl+V.
-        if clipboard_win::is_format_avail(formats::CF_DIB)
-            || clipboard_win::is_format_avail(formats::CF_BITMAP)
-        {
-            self.scroll_bottom();
-            return self.send(&b"\x1bv"[..]);
-        }
-        // Archivos copiados en el Explorador: pegar sus rutas.
-        if let Ok(files) = clipboard_win::get_clipboard::<Vec<String>, _>(formats::FileList)
-            && !files.is_empty()
-        {
-            let s: Vec<String> = files.iter().map(|f| quote_path(f)).collect();
-            self.paste_text(&s.join(" "));
+        match self.clipboard.as_ref().and_then(Clipboard::paste) {
+            Some(Paste::Text(t)) => self.paste_text(&t),
+            Some(Paste::Files(f)) => self.paste_text(&quote_paths(&f)),
+            // Imagen: Claude Code la lee del portapapeles al recibir Ctrl+V.
+            Some(Paste::Image) => {
+                self.scroll_bottom();
+                self.send(&b"\x16"[..]);
+            }
+            None => {}
         }
     }
 
@@ -551,7 +525,6 @@ impl Win {
             self.scale,
             self.tabs.len(),
             self.search.is_some(),
-            self.cfg.mic,
         )
     }
 
@@ -608,10 +581,7 @@ impl Win {
             settings::Item::Theme(i) => {
                 self.cfg.set_theme(i);
                 self.r.set_colors(&self.cfg);
-                let c = &self.cfg;
-                win32::style(&self.window, mix(c.bg, c.fg, 40), !c.light);
             }
-            settings::Item::Mic => self.cfg.mic = !self.cfg.mic,
             settings::Item::SelectDelete => self.cfg.select_delete = !self.cfg.select_delete,
             settings::Item::AutoUpdate => self.cfg.auto_update = !self.cfg.auto_update,
         }
@@ -681,7 +651,7 @@ impl Win {
         true
     }
 
-    /// Borde para redimensionar (la ventana no tiene marco de Windows).
+    /// Borde para redimensionar (la ventana no tiene marco del sistema).
     fn edge(&self, x: f64, y: f64) -> Option<ResizeDirection> {
         if self.maximized {
             return None;
@@ -790,7 +760,6 @@ impl Win {
         let panel = self.settings.map(|hover| {
             let st = settings::State {
                 theme: self.cfg.theme,
-                mic: self.cfg.mic,
                 select_delete: self.cfg.select_delete,
                 auto_update: self.cfg.auto_update,
                 update_note: self.update_note(),
@@ -799,25 +768,19 @@ impl Win {
             (self.panel(), st)
         });
         self.r.overlay = panel.as_ref().map(|(p, _)| p.span());
-        let Ok(mut buf) = self.surface.buffer_mut() else {
-            return;
-        };
-        if buf.width().get() as usize != self.r.width
-            || buf.height().get() as usize != self.r.height
-        {
-            return;
-        }
-        let lost = buf.age() == 0;
+        let len = self.r.width * self.r.height;
+        let lost = self.fb.len() != len;
+        self.fb.resize(len, 0);
         let bar = self.bar_dirty || lost || self.r.force_full;
         let mut rects = {
             let mut term = self.tabs[self.active].term.lock();
-            self.r.draw(&mut buf, &mut term, self.focused, lost)
+            self.r.draw(&mut self.fb, &mut term, self.focused, lost)
         };
         // Lo que tapa el panel se acaba de repintar: dibujarlo encima.
         if let Some((p, st)) = &panel
             && !rects.is_empty()
         {
-            self.r.draw_panel(&mut buf, p, st);
+            self.r.draw_panel(&mut self.fb, p, st);
         }
         if bar {
             self.bar_dirty = false;
@@ -839,18 +802,56 @@ impl Win {
                 failed: s.failed,
             });
             rects.extend(self.r.draw_bar(
-                &mut buf,
+                &mut self.fb,
                 &infos,
                 self.active,
                 hover,
                 self.maximized,
                 sv.as_ref(),
-                self.cfg.mic,
                 self.settings.is_some(),
             ));
         }
         if !rects.is_empty() {
-            let _ = buf.present_with_damage(&rects);
+            self.present(rects);
+        }
+    }
+
+    fn present(&mut self, rects: Vec<softbuffer::Rect>) {
+        let w = self.r.width;
+        let Ok(mut buf) = self.surface.buffer_mut() else {
+            return;
+        };
+        if buf.len() != self.fb.len() || buf.width().get() as usize != w {
+            // Tamaño a medio cambiar: no perder este cuadro.
+            self.r.force_full = true;
+            return;
+        }
+        match buf.age() {
+            age @ (1 | 2) => {
+                let old = if age == 2 { &self.last_rects[..] } else { &[] };
+                for r in rects.iter().chain(old) {
+                    let y0 = r.y as usize * w;
+                    let y1 = (y0 + r.height.get() as usize * w).min(self.fb.len());
+                    if y0 < y1 {
+                        buf[y0..y1].copy_from_slice(&self.fb[y0..y1]);
+                    }
+                }
+            }
+            _ => buf.copy_from_slice(&self.fb),
+        }
+        let _ = buf.present_with_damage(&rects);
+        self.last_rects = rects;
+    }
+
+    /// Tasa de refresco del monitor donde esta la ventana. En Wayland recien se
+    /// sabe cuando la ventana ya se mostro.
+    fn update_frame(&mut self) {
+        if let Some(mhz) = self
+            .window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+        {
+            self.frame = Duration::from_micros(1_000_000_000 / mhz.max(1) as u64);
         }
     }
 
@@ -934,9 +935,9 @@ impl Win {
                     // Ctrl+W cierra la pestaña, como en el navegador
                     // (se pierde el ^W "borrar palabra" de bash/readline).
                     Some(KeyCode::KeyW) => return self.close_tab(self.active),
-                    // Claude Code deshace con Ctrl+_; ^Z no le hace nada en Windows.
+                    // Claude Code deshace con Ctrl+_; ^Z lo suspenderia.
                     Some(KeyCode::KeyZ)
-                        if self.tab().pid.is_some_and(|p| win32::runs(p, "claude.exe")) =>
+                        if self.tab().pid.is_some_and(|p| linux::runs(p, "claude")) =>
                     {
                         self.scroll_bottom();
                         return self.send(&b""[..]);
@@ -1016,9 +1017,8 @@ impl Win {
                 self.search_update();
             }
             _ if ctrl && !alt && ev.physical_key == PhysicalKey::Code(KeyCode::KeyV) => {
-                let clip = clipboard_win::get_clipboard_string().unwrap_or_default();
-                s.query.push_str(clip.lines().next().unwrap_or(""));
-                self.search_update();
+                let clip = self.clip_text();
+                self.search_input(clip.lines().next().unwrap_or(""));
             }
             _ if ctrl || alt => return false,
             Key::Named(NamedKey::PageUp | NamedKey::PageDown) if shift => return false,
@@ -1250,13 +1250,7 @@ impl Win {
             }
             (
                 MouseButton::Left,
-                Hit::TabClose(_)
-                | Hit::New
-                | Hit::Mic
-                | Hit::Settings
-                | Hit::Min
-                | Hit::Max
-                | Hit::Close,
+                Hit::TabClose(_) | Hit::New | Hit::Settings | Hit::Min | Hit::Max | Hit::Close,
             ) => {
                 self.bar_press = hit;
                 self.bar_dirty = true;
@@ -1278,7 +1272,6 @@ impl Win {
         match press {
             Hit::TabClose(i) => self.close_tab(i),
             Hit::New => self.new_tab(),
-            Hit::Mic => win32::dictate(),
             Hit::Settings => self.settings_toggle(),
             Hit::Min => self.window.set_minimized(true),
             Hit::Max => self.window.set_maximized(!self.maximized),
@@ -1384,7 +1377,7 @@ impl Win {
                 drop(t);
                 self.window.request_redraw();
             }
-            // Click derecho: copia si hay seleccion, si no pega (como Windows Terminal).
+            // Click derecho: copia si hay seleccion, si no pega.
             (MouseButton::Right, true) => {
                 if !self.copy() {
                     self.paste();
@@ -1468,12 +1461,10 @@ impl Win {
         let active = i == self.active;
         let reply = |w: &Self, s: String| w.tabs[i].notifier.notify(s.into_bytes());
         match ev {
-            // Dibujar aqui y no via request_redraw: WM_PAINT es la prioridad mas
-            // baja de Windows y no llega mientras haya salida continua.
             // Pestañas de fondo no dibujan; su estado se lee al activarlas.
             TermEvent::Wakeup if active => self.schedule(),
             TermEvent::Title(s) => {
-                self.tabs[i].title = Some(clean_title(s));
+                self.tabs[i].title = Some(s);
                 self.title_changed(active);
             }
             TermEvent::ResetTitle => {
@@ -1481,10 +1472,10 @@ impl Win {
                 self.title_changed(active);
             }
             TermEvent::ClipboardStore(_, s) => {
-                let _ = clipboard_win::set_clipboard_string(&s);
+                self.set_clip(&s);
             }
             TermEvent::ClipboardLoad(_, f) => {
-                let s = clipboard_win::get_clipboard_string().unwrap_or_default();
+                let s = self.clip_text();
                 reply(self, f(&s));
             }
             TermEvent::ColorRequest(c, f) => {
@@ -1548,14 +1539,10 @@ impl App {
             .with_inner_size(size)
             .with_min_inner_size(LogicalSize::new(360.0, 160.0))
             .with_decorations(false)
-            .with_undecorated_shadow(true)
-            // Icono embebido en el exe (assets/rayo.rc, ordinal 1): barra de tareas y Alt+Tab.
-            .with_window_icon(Icon::from_resource(1, None).ok())
-            .with_taskbar_icon(Icon::from_resource(1, None).ok())
-            .with_visible(false);
+            // Debe coincidir con rayo.desktop: de ahi sale el icono.
+            .with_name("rayo", "");
         let window = Rc::new(el.create_window(attrs)?);
         scale = window.scale_factor();
-        win32::style(&window, mix(cfg.bg, cfg.fg, 40), !cfg.light);
         window.set_ime_allowed(true);
 
         let ctx = softbuffer::Context::new(window.clone())?;
@@ -1564,11 +1551,10 @@ impl App {
         let (iw, ih) = (inner.width.max(1), inner.height.max(1));
         surface.resize(NonZeroU32::new(iw).unwrap(), NonZeroU32::new(ih).unwrap())?;
 
-        let frame = window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-            .map(|mhz| Duration::from_micros(1_000_000_000 / mhz.max(1) as u64))
-            .unwrap_or(Duration::from_micros(16_667));
+        let tx = self.proxy.clone();
+        let clipboard = Clipboard::new(&window, move |files| {
+            let _ = tx.send_event(Ev::Dropped(files));
+        });
 
         tty::setup_env();
         let mut w = Win {
@@ -1576,6 +1562,9 @@ impl App {
             window,
             surface,
             _ctx: ctx,
+            fb: Vec::new(),
+            last_rects: Vec::new(),
+            clipboard,
             r,
             tabs: Vec::new(),
             active: 0,
@@ -1606,7 +1595,7 @@ impl App {
             bar_dirty: true,
             drag_tab: None,
             last_bar_click: None,
-            frame,
+            frame: Duration::from_micros(16_667),
             last_frame: None,
             redraw_at: None,
             editor: cfg.editor.clone(),
@@ -1630,9 +1619,8 @@ impl App {
             }
             None => w.spawn_tab(cfg.cwd.clone())?,
         }
-        // Primer frame antes de mostrar: sin destello blanco.
+        // En Wayland la ventana aparece con el primer cuadro.
         w.redraw();
-        w.window.set_visible(true);
         w.focused = w.window.has_focus();
         w.tab().term.lock().is_focused = w.focused;
         w.r.force_full = true;
@@ -1662,6 +1650,8 @@ impl ApplicationHandler<Ev> for App {
             Ev::Term(tab, ev) => w.on_term_event(tab, ev),
             Ev::Claude(tab, st) => w.on_claude(tab, st),
             Ev::Updated(o) => w.on_updated(o),
+            // Soltar archivos pega su ruta (Claude Code lee imagenes asi).
+            Ev::Dropped(f) => w.paste_text(&format!("{} ", quote_paths(&f))),
         }
         if w.exit {
             el.exit();
@@ -1677,6 +1667,7 @@ impl ApplicationHandler<Ev> for App {
             WindowEvent::RedrawRequested => w.schedule(),
             WindowEvent::Resized(size) => {
                 w.maximized = w.window.is_maximized();
+                w.update_frame();
                 if let (Some(sw), Some(sh)) =
                     (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                 {
@@ -1690,6 +1681,7 @@ impl ApplicationHandler<Ev> for App {
             }
             WindowEvent::Focused(f) => {
                 w.focused = f;
+                w.update_frame();
                 if f {
                     let a = w.active;
                     w.tabs[a].seen();
@@ -1724,11 +1716,6 @@ impl ApplicationHandler<Ev> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => w.on_mouse_button(button, state),
             WindowEvent::MouseWheel { delta, .. } => w.on_wheel(delta),
-            // Arrastrar archivos a la ventana pega su ruta (Claude Code lee imagenes asi).
-            WindowEvent::DroppedFile(path) => {
-                let p = quote_path(&path.to_string_lossy());
-                w.paste_text(&format!("{p} "));
-            }
             _ => {}
         }
         if w.exit {
@@ -1752,6 +1739,7 @@ impl ApplicationHandler<Ev> for App {
 
 fn main() {
     crash::install();
+    linux::exe();
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("--hook") {
         return claude::hook(&args.next().unwrap_or_default());
@@ -1759,20 +1747,10 @@ fn main() {
     let mut cfg = config::load();
     let fresh = std::env::args_os().skip(1).any(|a| a == "--new");
     let mut asked_dir = false;
-    // `rayo.exe <carpeta>`: abrir ahi (menu contextual del Explorador).
-    // `"C:\"` llega como `C:"` (la \ escapa la comilla): se limpia y se vuelve a
-    // `C:\` (`C:` solo es "la carpeta actual de C:", no la raiz).
+    // `rayo <carpeta>`: abrir ahi.
     if let Some(dir) = std::env::args_os()
         .skip(1)
-        .map(|a| {
-            let s = a.to_string_lossy();
-            let s = s.trim_end_matches(|c: char| c == '"' || c.is_whitespace());
-            PathBuf::from(if s.ends_with(':') {
-                format!("{s}\\")
-            } else {
-                s.to_string()
-            })
-        })
+        .map(PathBuf::from)
         .find(|p| p.is_dir())
     {
         cfg.cwd = Some(dir);
@@ -1801,6 +1779,10 @@ fn main() {
         restore,
     };
     let _ = el.run_app(&mut app);
+    claude::cleanup();
+    // Sin soltar `app`: el hilo del portapapeles sigue usando la conexion de la
+    // ventana. Al salir, el kernel cierra las PTY y los shells reciben SIGHUP.
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -1808,19 +1790,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base64_rfc4648() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    fn comillas_para_el_shell() {
+        let q = |s: &str| quote_path(Path::new(s));
+        assert_eq!(q("/tmp/año.png"), "/tmp/año.png");
+        assert_eq!(q("/tmp/mi foto.png"), "'/tmp/mi foto.png'");
+        assert_eq!(q("/tmp/$(x)'y"), r"'/tmp/$(x)'\''y'");
     }
 
     #[test]
-    fn hook_solo_en_powershell() {
-        assert!(shell_cmdline("pwsh.exe -NoLogo").contains("-EncodedCommand"));
-        assert!(shell_cmdline("powershell.exe").contains("-EncodedCommand"));
-        assert_eq!(shell_cmdline("cmd.exe"), "cmd.exe");
-        assert_eq!(shell_cmdline("pwsh -Command x"), "pwsh -Command x");
+    fn nombre_del_shell() {
+        assert_eq!(shell_name("/usr/bin/fish -l"), "fish");
     }
 }

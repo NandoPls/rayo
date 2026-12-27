@@ -11,7 +11,6 @@ pub enum Item {
     /// Dentro del panel pero sobre nada clickeable.
     None,
     Theme(usize),
-    Mic,
     SelectDelete,
     AutoUpdate,
 }
@@ -19,7 +18,6 @@ pub enum Item {
 /// Lo que muestra el panel.
 pub struct State {
     pub theme: usize,
-    pub mic: bool,
     pub select_delete: bool,
     pub auto_update: bool,
     /// Subtitulo de "Actualizar solo" (estado de la ultima actualizacion).
@@ -27,8 +25,7 @@ pub struct State {
     pub hover: Item,
 }
 
-const TOGGLES: [(Item, &str, &str); 3] = [
-    (Item::Mic, "Micrófono", "Dictado por voz"),
+const TOGGLES: [(Item, &str, &str); 2] = [
     (
         Item::SelectDelete,
         "Borrar selección",
@@ -230,7 +227,6 @@ impl Panel {
                 cv.round_rect(rx, ry + 1, rw, rh - 2, self.px(6.0) as f32, hover_bg);
             }
             let on = match item {
-                Item::Mic => st.mic,
                 Item::AutoUpdate => st.auto_update,
                 _ => st.select_delete,
             };
@@ -272,14 +268,14 @@ mod tests {
         let (x, y, w, h) = p.theme_row(2);
         let c = |(x, y, w, h): (i32, i32, i32, i32)| ((x + w / 2) as f64, (y + h / 2) as f64);
         assert_eq!(p.hit(c((x, y, w, h)).0, c((x, y, w, h)).1), Item::Theme(2));
-        let (cx, cy) = c(p.toggle_row(1));
+        let (cx, cy) = c(p.toggle_row(0));
         assert_eq!(p.hit(cx, cy), Item::SelectDelete);
         assert_eq!(p.hit(0.0, 0.0), Item::None);
         assert!(!p.contains(0.0, 0.0));
         // Todo el contenido cabe dentro del panel.
-        let (cx, cy) = c(p.toggle_row(2));
+        let (cx, cy) = c(p.toggle_row(1));
         assert_eq!(p.hit(cx, cy), Item::AutoUpdate);
-        let (_, ty, _, th) = p.toggle_row(2);
+        let (_, ty, _, th) = p.toggle_row(1);
         assert!(ty + th <= p.y + p.h);
         // Alineado al borde derecho del engranaje.
         assert_eq!(p.x + p.w, 936);

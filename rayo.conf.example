@@ -1,20 +1,19 @@
-# rayo: copiar a %APPDATA%\rayo\rayo.conf (o apuntar RAYO_CONFIG a otro archivo).
+# rayo: copiar a ~/.config/rayo/rayo.conf (o apuntar RAYO_CONFIG a otro archivo).
 # Formato: clave = valor. Todo es opcional.
 
-# Archivo de fuente: nombre en C:\Windows\Fonts / fuentes de usuario, o ruta absoluta.
-# font = CascadiaMono.ttf
-# Tamano en puntos (como Windows Terminal).
+# Fuente: familia, archivo .ttf/.otf o ruta absoluta.
+# font = JetBrains Mono
+# Tamano en puntos.
 # font_size = 12
 
-# Linea de comando completa del shell. Default: pwsh.exe si existe, si no powershell.exe.
-# shell = pwsh.exe -NoLogo
-# cwd = D:\
+# Shell con sus argumentos. Default: el tuyo ($SHELL).
+# shell = /usr/bin/fish
+# cwd = /home/usuario/Proyectos
 
-# Ctrl+click en rutas archivo:linea. Default: VS Code (code.cmd) si esta en PATH;
-# si no, la app predeterminada de Windows. Plantilla con {file}, {line}, {col}.
-# Si el programa es .cmd/.bat, escribir la extension.
-# editor = code.cmd -g {file}:{line}:{col}
-# editor = "C:\Program Files\Notepad++\notepad++.exe" -n{line} "{file}"
+# Ctrl+click en rutas archivo:linea. Default: VS Code si esta en PATH; si no,
+# la app predeterminada. Plantilla con {file}, {line}, {col}.
+# editor = code -g {file}:{line}:{col}
+# editor = "/opt/mi editor/ed" -n{line} "{file}"
 
 # padding = 6
 # scrollback = 10000

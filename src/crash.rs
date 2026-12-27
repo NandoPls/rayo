@@ -1,6 +1,5 @@
-//! Si rayo se cae por un panic, deja el motivo en %APPDATA%\rayo\crash.log
-//! y avisa con un cuadro antes de cerrarse (en release no hay consola y
-//! panic=abort cierra sin mensaje).
+//! Si rayo se cae por un panic, deja el motivo en ~/.config/rayo/crash.log y
+//! avisa con una notificacion (abierto desde el menu no hay consola donde verlo).
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -9,16 +8,6 @@ use std::path::PathBuf;
 
 /// Tope del log: si lo pasa, se empieza de cero.
 const MAX_LOG: u64 = 64 * 1024;
-
-#[link(name = "kernel32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn GetLocalTime(t: *mut [u16; 8]);
-}
-
-#[link(name = "user32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
-}
 
 pub fn path() -> Option<PathBuf> {
     crate::config::path().and_then(|p| p.parent().map(|d| d.join("crash.log")))
@@ -52,9 +41,15 @@ pub fn install() {
         if saved && let Some(p) = path() {
             let _ = write!(text, "\n\nGuardado en {}", p.display());
         }
-        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        // MB_ICONERROR | MB_TOPMOST
-        unsafe { MessageBoxW(0, w(&text).as_ptr(), w("rayo").as_ptr(), 0x10 | 0x40000) };
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "--app-name=rayo",
+                "--icon=rayo",
+                "--urgency=critical",
+                "rayo",
+            ])
+            .arg(text)
+            .status();
     }));
 }
 
@@ -75,11 +70,21 @@ fn append(p: &PathBuf, entry: &str) -> bool {
 
 /// Fecha y hora local, "2026-11-22 14:05:09".
 fn now() -> String {
-    let mut t = [0u16; 8];
-    unsafe { GetLocalTime(&mut t) };
+    // SAFETY: `tm` es un struct de C valido en cero y localtime_r lo llena.
+    let t = unsafe {
+        let secs = libc::time(std::ptr::null_mut());
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut t);
+        t
+    };
     format!(
         "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t[0], t[1], t[3], t[4], t[5], t[6]
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min,
+        t.tm_sec
     )
 }
 

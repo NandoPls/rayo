@@ -1,7 +1,7 @@
-"""Genera assets/rayo.ico (rayo naranja sobre cuadrado oscuro).
+"""Genera assets/rayo-256.png (rayo naranja sobre cuadrado oscuro).
 
 Uso: python assets/icon.py
-Cada tamano se dibuja aparte a 8x y se reduce, para que el de 16 px no quede borroso.
+Se dibuja a 8x y se reduce, para bordes suaves.
 """
 
 from pathlib import Path
@@ -19,7 +19,6 @@ BOLT = [
     (0.77, 0.41), (0.55, 0.41), (0.74, 0.07),
 ]
 
-SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 SS = 8
 
 
@@ -39,20 +38,16 @@ def render(size: int) -> Image.Image:
         t = y / (n - 1)
         gd.line((0, y, n, y), fill=tuple(int(TOP[i] + (BOTTOM[i] - TOP[i]) * t) for i in range(4)))
     mask = Image.new("L", (n, n), 0)
-    # En tamanos chicos el rayo ocupa mas para que se lea.
-    k = 1.08 if size <= 24 else 1.0
-    pts = [((x - 0.5) * k * n + n / 2, (y - 0.5) * k * n + n / 2) for x, y in BOLT]
+    pts = [(x * n, y * n) for x, y in BOLT]
     ImageDraw.Draw(mask).polygon(pts, fill=255)
     img.paste(grad, (0, 0), mask)
     return img.resize((size, size), Image.LANCZOS)
 
 
 def main() -> None:
-    out = Path(__file__).with_name("rayo.ico")
-    imgs = [render(s) for s in SIZES]
-    imgs[-1].save(out, format="ICO", sizes=[(s, s) for s in SIZES], append_images=imgs[:-1])
-    imgs[-1].save(out.with_name("rayo-256.png"))
-    print(f"{out} ({out.stat().st_size} bytes)")
+    out = Path(__file__).with_name("rayo-256.png")
+    render(256).save(out)
+    print(out)
 
 
 if __name__ == "__main__":

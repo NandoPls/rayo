@@ -1,12 +1,12 @@
 //! Estado de Claude Code en cada pestaña, via hooks.
 //!
-//! Cada pestaña recibe en su entorno `RAYO_PIPE` (pipe de esta ventana) y
-//! `RAYO_TAB` (su id). Los hooks de Claude Code corren `rayo.exe --hook <estado>`,
-//! que hereda ese entorno y manda "<tab> <estado>" por el pipe. Todo local:
-//! el pipe rechaza clientes remotos.
+//! Cada pestaña recibe en su entorno `RAYO_SOCK` (socket de esta ventana) y
+//! `RAYO_TAB` (su id). Los hooks de Claude Code corren `rayo --hook <estado>`,
+//! que hereda ese entorno y manda "<tab> <estado>" por el socket. Todo local.
 
-use std::ffi::c_void;
-use std::io::Write;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -32,36 +32,35 @@ impl State {
     }
 }
 
-pub fn pipe_name() -> String {
-    format!(r"\\.\pipe\rayo-{}", std::process::id())
+/// Socket de esta ventana, en la carpeta privada del usuario (/run/user/UID).
+pub fn socket_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join(format!("rayo-{}.sock", std::process::id()))
 }
 
-/// `rayo.exe --hook <estado>`: avisa a la ventana dueña de la pestaña. Fuera de
+/// `rayo --hook <estado>`: avisa a la ventana dueña de la pestaña. Fuera de
 /// rayo (sin las variables) no hace nada. Nunca falla: un hook que falla
 /// molestaria en Claude Code.
 pub fn hook(state: &str) {
-    let (Some(pipe), Some(tab)) = (
-        std::env::var_os("RAYO_PIPE"),
+    let (Some(sock), Some(tab)) = (
+        std::env::var_os("RAYO_SOCK"),
         std::env::var("RAYO_TAB").ok(),
     ) else {
         return;
     };
-    if State::parse(state).is_none() {
-        return;
+    if State::parse(state).is_some() {
+        send(Path::new(&sock), &format!("{tab} {state}"));
     }
-    send(&pipe, &format!("{tab} {state}"));
 }
 
-/// Escribe un mensaje al pipe. Tiene una sola instancia: si otro hook la esta
-/// usando, reintenta un momento.
-fn send(pipe: &std::ffi::OsStr, msg: &str) -> bool {
-    for _ in 0..25 {
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(pipe) {
-            return f.write_all(msg.as_bytes()).is_ok();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    false
+fn send(sock: &Path, msg: &str) -> bool {
+    UnixDatagram::unbound().is_ok_and(|s| {
+        // Ventana colgada con la cola llena: no trabar a Claude Code.
+        let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+        s.send_to(msg.as_bytes(), sock).is_ok()
+    })
 }
 
 fn parse_msg(msg: &str) -> Option<(u64, State)> {
@@ -69,75 +68,27 @@ fn parse_msg(msg: &str) -> Option<(u64, State)> {
     Some((tab.parse().ok()?, State::parse(st)?))
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn CreateNamedPipeW(
-        name: *const u16,
-        open_mode: u32,
-        pipe_mode: u32,
-        max: u32,
-        out_size: u32,
-        in_size: u32,
-        timeout: u32,
-        sa: *const c_void,
-    ) -> isize;
-    fn ConnectNamedPipe(h: isize, ov: *mut c_void) -> i32;
-    fn DisconnectNamedPipe(h: isize) -> i32;
-    fn ReadFile(h: isize, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> i32;
-    fn GetLastError() -> u32;
-}
-
-/// Hilo que escucha el pipe de esta ventana y entrega cada aviso a `on_msg`.
+/// Hilo que escucha el socket de esta ventana y entrega cada aviso a `on_msg`.
 pub fn serve(on_msg: impl Fn(u64, State) + Send + 'static) {
-    const PIPE_ACCESS_INBOUND: u32 = 1;
-    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
-    const ERROR_PIPE_CONNECTED: u32 = 535;
-    let name: Vec<u16> = pipe_name().encode_utf16().chain([0]).collect();
+    let path = socket_path();
+    // Resto de un proceso muerto que tuvo este mismo PID.
+    let _ = std::fs::remove_file(&path);
+    let Ok(sock) = UnixDatagram::bind(&path) else {
+        return;
+    };
     std::thread::spawn(move || {
-        let h = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_INBOUND,
-                PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                0,
-                256,
-                0,
-                std::ptr::null(),
-            )
-        };
-        if h == -1 {
-            return;
-        }
-        loop {
-            let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
-                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-            if ok {
-                let mut buf = [0u8; 64];
-                let mut n = 0u32;
-                let mut len = 0usize;
-                // El cliente escribe una sola vez y cierra.
-                while len < buf.len()
-                    && unsafe {
-                        ReadFile(
-                            h,
-                            buf[len..].as_mut_ptr(),
-                            (buf.len() - len) as u32,
-                            &mut n,
-                            std::ptr::null_mut(),
-                        )
-                    } != 0
-                    && n > 0
-                {
-                    len += n as usize;
-                }
-                if let Some((tab, st)) = std::str::from_utf8(&buf[..len]).ok().and_then(parse_msg) {
-                    on_msg(tab, st);
-                }
+        let mut buf = [0u8; 64];
+        while let Ok(n) = sock.recv(&mut buf) {
+            if let Some((tab, st)) = std::str::from_utf8(&buf[..n]).ok().and_then(parse_msg) {
+                on_msg(tab, st);
             }
-            unsafe { DisconnectNamedPipe(h) };
         }
     });
+}
+
+/// Borra el socket al cerrar.
+pub fn cleanup() {
+    let _ = std::fs::remove_file(socket_path());
 }
 
 #[cfg(test)]
@@ -153,16 +104,17 @@ mod tests {
     }
 
     #[test]
-    fn pipe_ida_y_vuelta() {
+    fn socket_ida_y_vuelta() {
         let (tx, rx) = std::sync::mpsc::channel();
         serve(move |t, s| {
             let _ = tx.send((t, s));
         });
-        std::thread::sleep(std::time::Duration::from_millis(100));
         for (i, st) in ["working", "wait", "done"].iter().enumerate() {
-            assert!(send(pipe_name().as_ref(), &format!("{i} {st}")));
+            assert!(send(&socket_path(), &format!("{i} {st}")));
             let got = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
             assert_eq!(got, (i as u64, State::parse(st).unwrap()));
         }
+        cleanup();
+        assert!(!socket_path().exists());
     }
 }

@@ -1,6 +1,6 @@
-//! Config minima: archivo `key = value` en %APPDATA%\rayo\rayo.conf.
+//! Config minima: archivo `key = value` en ~/.config/rayo/rayo.conf.
 //! Sin serde/toml para mantener binario chico y arranque rapido.
-//! Lo que se cambia desde el panel (tema, microfono, borrar seleccion) va a
+//! Lo que se cambia desde el panel (tema, borrar seleccion) va a
 //! `prefs`, al lado: rayo nunca reescribe el rayo.conf del usuario.
 
 use std::env;
@@ -20,9 +20,9 @@ enum Slot {
 
 #[derive(Clone)]
 pub struct Config {
-    /// Archivo de fuente (nombre en C:\Windows\Fonts o ruta absoluta).
+    /// Fuente: familia ("JetBrains Mono"), archivo .ttf/.otf o ruta absoluta.
     pub font: Option<String>,
-    /// Tamano en puntos (como Windows Terminal).
+    /// Tamano en puntos.
     pub font_size: f32,
     /// Linea de comando completa del shell.
     pub shell: String,
@@ -36,8 +36,6 @@ pub struct Config {
     pub rows: usize,
     /// Indice en `THEMES`.
     pub theme: usize,
-    /// Boton de dictado en la barra.
-    pub mic: bool,
     /// Retroceso/Supr con texto marcado en la linea del cursor lo borra.
     pub select_delete: bool,
     /// Actualizarse solo desde el repo git (ver `update`).
@@ -64,7 +62,6 @@ impl Default for Config {
             columns: 120,
             rows: 32,
             theme: 0,
-            mic: true,
             select_delete: false,
             auto_update: true,
             fg: 0,
@@ -110,8 +107,8 @@ impl Config {
         }
         let text = format!(
             "# Lo escribe rayo desde el panel de configuracion.\n\
-             theme = {}\nmic = {}\nselect_delete = {}\nauto_update = {}\n",
-            THEMES[self.theme].id, self.mic as u8, self.select_delete as u8, self.auto_update as u8
+             theme = {}\nselect_delete = {}\nauto_update = {}\n",
+            THEMES[self.theme].id, self.select_delete as u8, self.auto_update as u8
         );
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, text).is_ok() {
@@ -120,23 +117,23 @@ impl Config {
     }
 }
 
-/// pwsh si esta en PATH, si no Windows PowerShell.
+/// El shell del usuario ($SHELL).
 fn default_shell() -> String {
-    let has_pwsh = env::var_os("PATH")
-        .map(|p| env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file()))
-        .unwrap_or(false);
-    if has_pwsh {
-        "pwsh.exe -NoLogo".into()
-    } else {
-        "powershell.exe -NoLogo".into()
-    }
+    env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into())
 }
 
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = env::var_os("RAYO_CONFIG") {
         return Some(PathBuf::from(p));
     }
-    env::var_os("APPDATA").map(|a| Path::new(&a).join("rayo").join("rayo.conf"))
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+        .map(|d| d.join("rayo/rayo.conf"))
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -212,7 +209,6 @@ pub fn load() -> Config {
             "columns" => c.columns = v.parse().unwrap_or(c.columns).max(10),
             "rows" => c.rows = v.parse().unwrap_or(c.rows).max(3),
             "theme" => theme = Some(crate::themes::find(v)),
-            "mic" => c.mic = parse_bool(v, c.mic),
             "select_delete" => c.select_delete = parse_bool(v, c.select_delete),
             "auto_update" => c.auto_update = parse_bool(v, c.auto_update),
             _ => {}
@@ -224,7 +220,6 @@ pub fn load() -> Config {
         let v = raw.trim();
         match k {
             "theme" => theme = Some(crate::themes::find(v)),
-            "mic" => c.mic = parse_bool(v, c.mic),
             "select_delete" => c.select_delete = parse_bool(v, c.select_delete),
             "auto_update" => c.auto_update = parse_bool(v, c.auto_update),
             _ => {}
