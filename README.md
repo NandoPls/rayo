@@ -50,7 +50,7 @@ Compila, copia el binario a `~/.local/bin/rayo` y agrega, sin `sudo`:
 | Ctrl+Shift+T / Ctrl+Shift+D / click en `+` | Pestaña nueva, en la misma carpeta que la actual |
 | Ctrl+W / Ctrl+Shift+W / click medio en la pestaña | Cerrar pestaña |
 | Ctrl+Tab / Ctrl+Shift+Tab | Pestaña siguiente / anterior |
-| Ctrl+1…8 / Ctrl+9 | Ir a la pestaña N / a la última |
+| Ctrl o Alt + 1…8 / Ctrl o Alt + 9 | Ir a la pestaña N / a la última |
 | Arrastrar pestaña | Reordenar |
 | Doble click en la barra | Maximizar / restaurar |
 | Ctrl+Shift+N | Ventana nueva |

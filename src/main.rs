@@ -881,6 +881,25 @@ impl Win {
             self.mods.shift_key(),
             self.mods.alt_key(),
         );
+        // Ctrl+N o Alt+N: ir a la pestaña N.
+        if ctrl != alt && !shift {
+            let digit = match ev.physical_key {
+                PhysicalKey::Code(KeyCode::Digit1) => Some(0),
+                PhysicalKey::Code(KeyCode::Digit2) => Some(1),
+                PhysicalKey::Code(KeyCode::Digit3) => Some(2),
+                PhysicalKey::Code(KeyCode::Digit4) => Some(3),
+                PhysicalKey::Code(KeyCode::Digit5) => Some(4),
+                PhysicalKey::Code(KeyCode::Digit6) => Some(5),
+                PhysicalKey::Code(KeyCode::Digit7) => Some(6),
+                PhysicalKey::Code(KeyCode::Digit8) => Some(7),
+                // 9 = ultima, como en el navegador.
+                PhysicalKey::Code(KeyCode::Digit9) => Some(self.tabs.len() - 1),
+                _ => None,
+            };
+            if let Some(i) = digit {
+                return self.select(i);
+            }
+        }
         if ctrl && !alt {
             let code = match ev.physical_key {
                 PhysicalKey::Code(c) => Some(c),
@@ -911,22 +930,6 @@ impl Win {
                 }
             }
             if !shift {
-                let digit = match code {
-                    Some(KeyCode::Digit1) => Some(0),
-                    Some(KeyCode::Digit2) => Some(1),
-                    Some(KeyCode::Digit3) => Some(2),
-                    Some(KeyCode::Digit4) => Some(3),
-                    Some(KeyCode::Digit5) => Some(4),
-                    Some(KeyCode::Digit6) => Some(5),
-                    Some(KeyCode::Digit7) => Some(6),
-                    Some(KeyCode::Digit8) => Some(7),
-                    // Ctrl+9 = ultima, como en el navegador.
-                    Some(KeyCode::Digit9) => Some(self.tabs.len() - 1),
-                    _ => None,
-                };
-                if let Some(i) = digit {
-                    return self.select(i);
-                }
                 match code {
                     Some(KeyCode::Tab) => return self.cycle(1),
                     // Ctrl+C copia si hay seleccion; si no, manda ^C.
